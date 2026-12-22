@@ -1,7 +1,7 @@
 //! Pruebas sin bocinas: se genera el audio y se mide.
 
 use atril_audio::{Command, INSTRUMENTS, Renderer};
-use atril_core::{TPQ, musicxml, timeline};
+use atril_core::{TPQ, timeline};
 use std::sync::{Arc, OnceLock};
 
 const RATE: u32 = 44100;
@@ -14,15 +14,30 @@ fn font() -> &'static Arc<rustysynth::SoundFont> {
     })
 }
 
-fn kreisler() -> Arc<timeline::Timeline> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../atril-core/tests/data/kreisler05.musicxml");
-    let page = musicxml::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
-    Arc::new(timeline::build(&[&page], timeline::Options { part: 0, repeats: true, transpose: 0, bpm: 60.0 }))
+/// Melodía de 120 tiempos con acordes acentuados, como una pieza de violín. Empieza con un re5 de dos tiempos.
+fn melody() -> Arc<timeline::Timeline> {
+    let keys = [74, 76, 78, 79, 81, 79, 78, 76];
+    let mut events = Vec::new();
+    let mut note = |from: i64, to: i64, key: u8, velocity: u8| {
+        events.push(timeline::Event { tick: from, velocity, key, staff: 0 });
+        events.push(timeline::Event { tick: to, velocity: 0, key, staff: 0 });
+    };
+    note(0, 2 * TPQ, 74, 90);
+    for beat in 2..120 {
+        let (from, to) = (beat * TPQ, (beat + 1) * TPQ);
+        note(from, to, keys[beat as usize % keys.len()], 90);
+        if beat % 4 == 0 {
+            [57, 62, 66].map(|key| note(from, to, key, 106));
+        }
+    }
+    events.sort_by_key(|e| (e.tick, e.velocity));
+    let clicks = (0..120).map(|beat| timeline::Click { tick: beat * TPQ, strong: beat % 3 == 0 }).collect();
+    Arc::new(timeline::Timeline { events, clicks, end: 120 * TPQ, ..Default::default() })
 }
 
 fn renderer(program: i32) -> Renderer {
     let mut r = Renderer::new(font(), RATE).unwrap();
-    r.apply(Command::Load(kreisler()));
+    r.apply(Command::Load(melody()));
     r.apply(Command::Tempo(60.0));
     r.apply(Command::Program(program));
     r
@@ -227,4 +242,46 @@ fn every_instrument_is_loud_enough() {
         let peak = render(&mut r, 15.0).iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!((0.15..0.95).contains(&peak), "{name}: {peak}");
     }
+}
+
+/// La eléctrica sostiene la nota y trae los armónicos de la distorsión; la acústica se apaga.
+#[test]
+fn electric_guitar_sings_and_acoustic_decays() {
+    let held = |name: &str| {
+        let program = INSTRUMENTS.iter().find(|i| i.0 == name).unwrap().1;
+        let end = 8 * TPQ;
+        let events = [(0, 95), (end, 0)].map(|(tick, velocity)| timeline::Event { tick, velocity, key: 64, staff: 0 });
+        let mut r = Renderer::new(font(), RATE).unwrap();
+        r.apply(Command::Load(Arc::new(timeline::Timeline { events: events.to_vec(), end, ..Default::default() })));
+        r.apply(Command::Tempo(120.0));
+        r.apply(Command::Program(program));
+        r.apply(Command::Play { count_in: 0, until: None });
+        let s = render(&mut r, 6.0);
+        let at = |t: f64| &s[(t * RATE as f64) as usize..((t + 0.4) * RATE as f64) as usize];
+        let bright: f64 = (4..9).map(|k| energy(at(1.5), 329.63 * k as f64)).sum::<f64>() / energy(at(1.5), 329.63);
+        assert!(rms(at(5.5)) < 0.002, "{name} zumba al soltar: {}", rms(at(5.5)));
+        (rms(at(2.0)) / rms(at(0.3)), bright)
+    };
+    let (electric, acoustic) = (held("guitarra-electrica"), held("guitarra-acustica"));
+    println!("eléctrica {electric:?}, acústica {acoustic:?}");
+    assert!(electric.0 > 0.6 && electric.0 > 2.0 * acoustic.0, "{electric:?} {acoustic:?}");
+    assert!(electric.1 > 10.0 * acoustic.1, "{electric:?} {acoustic:?}");
+}
+
+/// El metrónomo se oye igual con cualquier instrumento.
+#[test]
+fn metronome_skips_the_amplifier() {
+    let clicks = |program| {
+        let mut r = Renderer::new(font(), RATE).unwrap();
+        let clicks = vec![timeline::Click { tick: 0, strong: true }];
+        r.apply(Command::Load(Arc::new(timeline::Timeline { clicks, end: 2 * TPQ, ..Default::default() })));
+        r.apply(Command::Program(program));
+        r.apply(Command::Metronome(true));
+        r.apply(Command::Play { count_in: 0, until: None });
+        render(&mut r, 0.5)
+    };
+    let electric = INSTRUMENTS.iter().find(|i| i.0 == "guitarra-electrica").unwrap().1;
+    let (a, b) = (clicks(0), clicks(electric));
+    assert!(rms(&a) > 0.005);
+    assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3));
 }

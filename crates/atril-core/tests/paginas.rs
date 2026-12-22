@@ -1,9 +1,32 @@
 //! Pruebas con las páginas reales leídas por homr.
+//!
+//! Solo las de Brahms están en el repo. Las demás tienen derechos de autor y viven
+//! en `data/privado/`; sin ellas, sus pruebas se saltan.
 
 use atril_core::{check, edit, musicxml, snap, timeline, *};
 
+fn base(name: &str) -> Option<String> {
+    ["", "privado/"]
+        .map(|folder| format!("{}/tests/data/{folder}{name}", env!("CARGO_MANIFEST_DIR")))
+        .into_iter()
+        .find(|base| std::path::Path::new(&format!("{base}.json")).exists())
+}
+
+fn available() -> impl Iterator<Item = &'static str> {
+    ALL.into_iter().filter(|name| base(name).is_some())
+}
+
+macro_rules! needs {
+    ($name:expr) => {
+        if base($name).is_none() {
+            eprintln!("sin {}: prueba saltada", $name);
+            return;
+        }
+    };
+}
+
 fn load(name: &str) -> (Page, snap::Geometry) {
-    let base = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+    let base = base(name).unwrap();
     let mut page = musicxml::parse(&std::fs::read_to_string(format!("{base}.musicxml")).unwrap()).unwrap();
     let geometry: snap::Geometry =
         serde_json::from_str(&std::fs::read_to_string(format!("{base}.json")).unwrap()).unwrap();
@@ -21,7 +44,7 @@ fn options(part: usize) -> timeline::Options {
 
 #[test]
 fn notes_land_on_noteheads() {
-    for name in ALL {
+    for name in available() {
         let (page, geometry) = load(name);
         let notes: Vec<_> = page.notes.iter().filter(|n| n.pitch.is_some()).collect();
         let on_head = notes
@@ -36,7 +59,7 @@ fn notes_land_on_noteheads() {
 
 #[test]
 fn cursor_always_advances() {
-    for name in ALL {
+    for name in available() {
         let (page, _) = load(name);
         for part in 0..page.parts.len() {
             let t = timeline::build(&[&page], options(part));
@@ -59,7 +82,7 @@ fn cursor_always_advances() {
 
 #[test]
 fn every_note_on_has_its_off() {
-    for name in ALL {
+    for name in available() {
         let (page, _) = load(name);
         for part in 0..page.parts.len() {
             let t = timeline::build(&[&page], options(part));
@@ -72,7 +95,8 @@ fn every_note_on_has_its_off() {
 
 #[test]
 fn suspicious_measures() {
-    for name in ALL {
+    needs!("kreisler05");
+    for name in available() {
         let (page, _) = load(name);
         for part in 0..page.parts.len() {
             let bad = check::suspicious(&page, part, true);
@@ -90,6 +114,7 @@ fn suspicious_measures() {
 
 #[test]
 fn fixing_a_dotted_note_fixes_the_measure() {
+    needs!("kreisler05");
     let (mut page, _) = load("kreisler05");
     let trill = page.notes.iter().find(|n| n.measure == 2 && n.trill).unwrap().id;
     let after: Vec<i64> = page.notes.iter().filter(|n| n.measure == 2).map(|n| n.onset).collect();
@@ -101,6 +126,7 @@ fn fixing_a_dotted_note_fixes_the_measure() {
 
 #[test]
 fn insert_and_delete_are_opposites() {
+    needs!("foto21");
     let (mut page, _) = load("foto21");
     let before = page.notes.clone();
     let id = page.notes[5].id;
@@ -114,6 +140,7 @@ fn insert_and_delete_are_opposites() {
 /// Una nota que pasa a silencio y regresa conserva su altura, aunque la de al lado sea otra.
 #[test]
 fn a_silenced_note_comes_back() {
+    needs!("foto21");
     let (mut page, _) = load("foto21");
     let note = page.notes.iter().find(|n| n.pitch.is_some() && !n.trill && !n.tie_start && !n.tie_stop).unwrap().clone();
     let rest = edit::Edit::Rest { id: note.id };
@@ -129,6 +156,7 @@ fn a_silenced_note_comes_back() {
 
 #[test]
 fn pitch_follows_the_key() {
+    needs!("foto21");
     let (mut page, _) = load("foto21"); // re mayor
     let id = page.notes[1].id; // mi4
     edit::apply(&mut page, &edit::Edit::Step { id, by: 1 }).unwrap();
@@ -140,6 +168,7 @@ fn pitch_follows_the_key() {
 /// El inicio de Kreisler p. 5 suena re5, re4, fa#5, re5.
 #[test]
 fn melody_sounds_as_written() {
+    needs!("kreisler05");
     let (page, _) = load("kreisler05");
     let t = timeline::build(&[&page], options(0));
     let keys: Vec<(i64, u8)> =
@@ -151,6 +180,7 @@ fn melody_sounds_as_written() {
 
 #[test]
 fn trills_alternate_and_end_on_the_note() {
+    needs!("kreisler05");
     let (page, _) = load("kreisler05");
     let n = page.notes.iter().find(|n| n.trill && n.measure == 2).unwrap();
     let start = 6 * TPQ + n.onset;
@@ -195,6 +225,7 @@ fn repeats_and_endings() {
 
 #[test]
 fn metronome_marks_each_beat() {
+    needs!("foto21");
     let (page, _) = load("foto21");
     let t = timeline::build(&[&page], options(0));
     assert_eq!(t.clicks.iter().take(5).map(|c| c.strong).collect::<Vec<_>>(), [true, false, false, false, true]);

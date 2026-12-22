@@ -2,8 +2,11 @@ target/
 node_modules/
 dist/
 reader/.venv/
-reader/__pycache__/
 vendor/
 assets/*.sf2
-src-tauri/gen/
+src-tauri/gen/schemas/
+publicar/
+__pycache__/
+crates/atril-core/tests/data/privado/
+src-tauri/gen/android/app/lector/
 reader/python/

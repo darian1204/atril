@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "instalador": "bash reader/empaquetar.sh && tauri build --config src-tauri/tauri.instalador.json"
+    "publicar": "python scripts/publicar.py"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

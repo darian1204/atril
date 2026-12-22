@@ -13,12 +13,12 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Windows describe sus errores en su propio idioma; aquí se dicen en español.
+/// El sistema describe sus errores en su propio idioma; aquí se dicen en español.
 fn disk(e: std::io::Error) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
         NotFound => "No encontré el archivo".into(),
-        PermissionDenied => "Windows no dio permiso para usar el archivo".into(),
+        PermissionDenied => "No hay permiso para usar el archivo".into(),
         StorageFull => "Ya no hay espacio en el disco".into(),
         _ => format!("No se pudo usar el archivo (error {})", e.raw_os_error().unwrap_or(0)),
     }

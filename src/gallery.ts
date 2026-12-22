@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { api, file, type Doc, type PieceCard, type Progress } from "./api";
 import { shelf, type View } from "./shelf";
 import { CHEER, fractionOf, justFinished, meter, setMeter } from "./progress";
+import { checkButton, updateButton, version } from "./update";
 import { dialog, fail, h, hold, icon, plural, segmented, toast } from "./ui";
 
 const VIEWS: [View | "grid", string, string][] = [
@@ -12,13 +13,14 @@ const VIEWS: [View | "grid", string, string][] = [
 /** La partitura que estaba al centro, para volver a ella al salir de una pieza. */
 let centre = "";
 
-function about() {
-  const node = dialog("Atril 0.4", [
-    h("p", {}, "Lee partituras y las toca. Todo se queda en esta computadora."),
+async function about() {
+  const node = dialog(`Atril ${await version()}`, [
+    h("p", {}, "Lee partituras y las toca. Todo se queda en este equipo."),
     h("p", {}, "Uses homr (https://github.com/liebharc/homr), licensed under AGPL-3.0. Modelos de lectura: CC BY-SA 4.0."),
     h("p", {}, "Sonidos: GeneralUser GS, de S. Christian Collins."),
     h("p", {}, "PDF: PDFium (BSD-3-Clause / Apache-2.0). App: Tauri, RustySynth y cpal."),
-  ], [h("button", { class: "primary", onclick: () => node.close() }, "Cerrar")]);
+    h("p", {}, "Atril es software libre (AGPL-3.0). Código: https://github.com/darian1204/atril"),
+  ], [checkButton(), h("span", { class: "grow" }), h("button", { class: "primary", onclick: () => node.close() }, "Cerrar")]);
 }
 
 export async function gallery(root: HTMLElement, enter: (id: string) => void) {
@@ -33,7 +35,7 @@ export async function gallery(root: HTMLElement, enter: (id: string) => void) {
   root.replaceChildren(
     h("main", { class: "gallery" },
       h("header", {}, h("img", { src: "/atril.svg", alt: "", width: 44, height: 44 }), h("h1", {}, "Atril"), search, views.node,
-        h("button", { class: "quiet", onclick: about }, "Acerca de"), add),
+        updateButton(), h("button", { class: "quiet", onclick: about }, "Acerca de"), add),
       carousel.node, grid));
 
   let cards: PieceCard[] = [];
@@ -118,7 +120,9 @@ export async function gallery(root: HTMLElement, enter: (id: string) => void) {
   }
 
   async function pick() {
-    const path = await open({ multiple: false, filters: [{ name: "Partituras", extensions: ["pdf", "png", "jpg", "jpeg", "webp", "bmp"] }] });
+    // Android filtra por tipo de archivo, no por extensión.
+    const extensions = /Android/.test(navigator.userAgent) ? ["application/pdf", "image/*"] : ["pdf", "png", "jpg", "jpeg", "webp", "bmp"];
+    const path = await open({ multiple: false, filters: [{ name: "Partituras", extensions }] });
     if (path) await bring(path);
   }
 

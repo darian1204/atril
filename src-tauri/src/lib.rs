@@ -1,10 +1,12 @@
 mod library;
 mod reader;
+#[cfg(not(target_os = "android"))]
+mod update;
 
 use atril_audio::{Command, INSTRUMENTS, Player};
 use atril_core::{Page, check, edit, timeline};
 use library::{Doc, Library, PageState, Piece, PieceCard, Result};
-use reader::Reader;
+use reader::{Reader, Source};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -100,8 +102,48 @@ fn library_list(app: State<App>) -> Result<Vec<PieceCard>> {
 }
 
 #[tauri::command(async)]
-fn doc_import(app: State<App>, path: PathBuf) -> Result<Doc> {
-    app.library.import(&path)
+fn doc_import(handle: AppHandle, app: State<App>, path: String) -> Result<Doc> {
+    #[cfg(target_os = "android")]
+    if path.starts_with("content://") {
+        let copy = copy_shared(&handle, &path)?;
+        let result = app.library.import(&copy);
+        let _ = std::fs::remove_file(copy);
+        return result;
+    }
+    let _ = handle;
+    app.library.import(&PathBuf::from(path))
+}
+
+/// Android entrega permisos, no rutas: se copia el archivo con su nombre.
+#[cfg(target_os = "android")]
+fn copy_shared(handle: &AppHandle, uri: &str) -> Result<PathBuf> {
+    use std::io::{Read, Seek};
+    use tauri_plugin_fs::{FilePath, FsExt, OpenOptions};
+    let missing = |_| "No encontré el archivo".to_string();
+    let source: FilePath = uri.parse().map_err(|_| "No encontré el archivo".to_string())?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let mut file = handle.fs().open(source, options).map_err(missing)?;
+    let mut start = [0u8; 12];
+    let count = file.read(&mut start).map_err(missing)?;
+    // El nombre puede venir sin extensión; el contenido no engaña.
+    let extension = match &start[..count] {
+        [b'%', b'P', b'D', b'F', ..] => "pdf",
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [0xFF, 0xD8, ..] => "jpg",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => "webp",
+        [b'B', b'M', ..] => "bmp",
+        _ => return Err("Solo se pueden agregar PDF o imágenes (PNG, JPG, WEBP, BMP)".into()),
+    };
+    let name = handle.path().file_name(uri).unwrap_or_default().replace(['/', '\\', '\0'], " ");
+    let stem = PathBuf::from(&name).file_stem().map_or("Partitura".into(), |s| s.to_string_lossy().to_string());
+    let folder = handle.path().app_cache_dir().map_err(|e| e.to_string())?.join("importar");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let path = folder.join(format!("{stem}.{extension}"));
+    file.rewind().map_err(missing)?;
+    let mut copy = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    std::io::copy(&mut file, &mut copy).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 #[tauri::command(async)]
@@ -362,6 +404,7 @@ fn position(app: State<App>) -> PositionView {
 }
 
 /// Primera ruta que existe: la instalada o la de desarrollo.
+#[cfg(not(target_os = "android"))]
 fn find(handle: &AppHandle, installed: &str, development: &str) -> PathBuf {
     let development = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(development);
     match handle.path().resource_dir().map(|d| d.join(installed)) {
@@ -370,15 +413,42 @@ fn find(handle: &AppHandle, installed: &str, development: &str) -> PathBuf {
     }
 }
 
+/// Lo que la app necesita del disco: PDFium, el lector y el banco de sonidos.
+#[cfg(not(target_os = "android"))]
+fn tools(handle: &AppHandle) -> tauri::Result<(PathBuf, Source, PathBuf)> {
+    Ok((
+        find(handle, "pdfium.dll", "vendor/pdfium/bin/pdfium.dll"),
+        Source::Program {
+            python: find(handle, "reader/python/python.exe", "reader/.venv/Scripts/python.exe"),
+            script: find(handle, "reader/lector.py", "reader/lector.py"),
+        },
+        find(handle, "GeneralUser-GS.sf2", "assets/GeneralUser-GS.sf2"),
+    ))
+}
+
+/// `MainActivity.kt` saca los sonidos del APK antes de arrancar y levanta el lector.
+#[cfg(target_os = "android")]
+fn tools(handle: &AppHandle) -> tauri::Result<(PathBuf, Source, PathBuf)> {
+    let files = handle.path().app_data_dir()?.join("files");
+    Ok(("libpdfium.so".into(), Source::Service(files.join("lector.sock")), files.join("GeneralUser-GS.sf2")))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Va primero: una segunda ventana leería y guardaría la misma biblioteca.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-        }))
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_fs::init());
+    // Va primero: una segunda ventana leería y guardaría la misma biblioteca.
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|setup| {
             let handle = setup.handle().clone();
@@ -387,15 +457,14 @@ pub fn run() {
                 None => handle.path().app_data_dir()?.join("library"),
             };
             handle.asset_protocol_scope().allow_directory(&root, true)?;
-            let pdfium = find(&handle, "pdfium.dll", "vendor/pdfium/bin/pdfium.dll");
+            let (pdfium, source, sounds) = tools(&handle)?;
             let library = Arc::new(Library::new(root, Some(pdfium))?);
             let open: Arc<Mutex<Option<Open>>> = Arc::default();
 
             let (notify, shared, books) = (handle.clone(), open.clone(), library.clone());
             let reader = Reader::new(
                 library.clone(),
-                find(&handle, "reader/python/python.exe", "reader/.venv/Scripts/python.exe"),
-                find(&handle, "reader/lector.py", "reader/lector.py"),
+                source,
                 move |progress, page| {
                     if progress.fraction.is_some() {
                         let _ = notify.emit("reading", &progress);
@@ -422,14 +491,18 @@ pub fn run() {
             for card in library.list()?.iter().rev().filter(|c| c.read < c.piece.pages.len()) {
                 reader.request(&card.piece.id);
             }
-            let player = Player::new(&find(&handle, "GeneralUser-GS.sf2", "assets/GeneralUser-GS.sf2"));
+            let player = Player::new(&sounds);
             setup.manage(App { library, reader, player, open });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             library_list, doc_import, doc_thumb, piece_create, piece_rename, piece_discard, piece_open, piece_close,
             page_retry, page_reread, prepare, page_edit, page_undo, check_pages, play, pause, seek, tempo, set_loop, mute,
-            metronome, volume, preview, position
+            metronome, volume, preview, position,
+            #[cfg(not(target_os = "android"))]
+            update::update_check,
+            #[cfg(not(target_os = "android"))]
+            update::update_install
         ])
         .run(tauri::generate_context!())
         .expect("Atril no pudo iniciar");

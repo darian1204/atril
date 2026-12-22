@@ -1,5 +1,6 @@
 {
   "bundle": {
+    "createUpdaterArtifacts": true,
     "resources": {
       "../reader/python/": "reader/python/"
     },
@@ -9,7 +10,8 @@
         "languages": [
           "Spanish"
         ],
-        "compression": "zlib"
+        "compression": "zlib",
+        "installerHooks": "instalador.nsh"
       }
     }
   }

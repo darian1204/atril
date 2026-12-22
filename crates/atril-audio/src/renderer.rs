@@ -1,3 +1,4 @@
+use crate::{ELECTRIC, amp::Amp};
 use atril_core::{TPQ, timeline::Timeline};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::sync::Arc;
@@ -61,6 +62,10 @@ const PREVIEW_CHANNEL: i32 = 2;
 
 pub struct Renderer {
     synth: Synthesizer,
+    /// El metrónomo va aparte para no pasar por el amplificador.
+    clicks: Synthesizer,
+    amp: Option<Amp>,
+    click_buffer: [Vec<f32>; 2],
     sample_rate: f64,
     timeline: Arc<Timeline>,
     playing: bool,
@@ -94,6 +99,9 @@ impl Renderer {
     pub fn new(font: &Arc<SoundFont>, sample_rate: u32) -> Result<Self, String> {
         Ok(Self {
             synth: synth(font, sample_rate)?,
+            clicks: synth(font, sample_rate)?,
+            amp: None,
+            click_buffer: Default::default(),
             sample_rate: sample_rate as f64,
             timeline: Arc::default(),
             playing: false,
@@ -120,6 +128,8 @@ impl Renderer {
     pub fn set_sample_rate(&mut self, font: &Arc<SoundFont>, sample_rate: u32) -> Result<(), String> {
         if self.sample_rate != sample_rate as f64 {
             self.synth = synth(font, sample_rate)?;
+            self.clicks = synth(font, sample_rate)?;
+            self.amp = None;
             self.sample_rate = sample_rate as f64;
             self.preview = None;
             self.apply(Command::Program(self.program));
@@ -210,6 +220,13 @@ impl Renderer {
                 self.program = program;
                 for channel in [0, 1, PREVIEW_CHANNEL] {
                     self.synth.process_midi_message(channel, 0xC0, program, 0);
+                    // El eco del sintetizador ensucia la distorsión; el amplificador pone el suyo.
+                    self.synth.process_midi_message(channel, 0xB0, 91, if program == ELECTRIC { 0 } else { 40 });
+                }
+                if program != ELECTRIC {
+                    self.amp = None;
+                } else if self.amp.is_none() {
+                    self.amp = Some(Amp::new(self.sample_rate as u32));
                 }
             }
             Command::Loop(region) => {
@@ -240,7 +257,7 @@ impl Renderer {
     }
 
     fn click(&mut self, strong: bool) {
-        self.synth.note_on(CLICK_CHANNEL, if strong { 76 } else { 77 }, if strong { 120 } else { 90 });
+        self.clicks.note_on(CLICK_CHANNEL, if strong { 76 } else { 77 }, if strong { 120 } else { 90 });
     }
 
     fn fire(&mut self) {
@@ -327,7 +344,20 @@ impl Renderer {
                 }
             }
             let end = done + frames as usize;
-            self.synth.render(&mut left[done..end], &mut right[done..end]);
+            let (left, right) = (&mut left[done..end], &mut right[done..end]);
+            self.synth.render(left, right);
+            if let Some(amp) = &mut self.amp {
+                amp.process(left, right);
+            }
+            let [click_left, click_right] = &mut self.click_buffer;
+            if click_left.len() < left.len() {
+                click_left.resize(left.len(), 0.0);
+                click_right.resize(left.len(), 0.0);
+            }
+            let (click_left, click_right) = (&mut click_left[..left.len()], &mut click_right[..left.len()]);
+            self.clicks.render(click_left, click_right);
+            left.iter_mut().zip(click_left).for_each(|(s, c)| *s += *c);
+            right.iter_mut().zip(click_right).for_each(|(s, c)| *s += *c);
             done = end;
         }
         for s in left.iter_mut().chain(right.iter_mut()) {

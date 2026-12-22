@@ -1,7 +1,8 @@
 //! Lectura de partituras en segundo plano con homr.
 //!
-//! En la PC se usa el lector de Python (`reader/`). La interfaz solo ve
-//! `Reader`, así que el lector en Rust podrá reemplazarlo sin tocar lo demás.
+//! En la PC el lector de Python (`reader/`) es un proceso hijo. En la tablet vive
+//! en un servicio de la app (`LectorService.kt`) y se le habla por un socket.
+//! El protocolo es el mismo.
 
 use crate::library::{Library, PageState, Result};
 use atril_core::{check, Page, musicxml, snap};
@@ -9,7 +10,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(not(target_os = "android"))]
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Clone, Debug, Serialize)]
@@ -32,23 +34,71 @@ struct Queue {
 
 pub struct Reader {
     queue: Arc<(Mutex<Queue>, Condvar)>,
+    #[cfg(not(target_os = "android"))]
+    running: Running,
 }
+
+/// Dónde está el lector.
+pub enum Source {
+    #[cfg(not(target_os = "android"))]
+    Program { python: PathBuf, script: PathBuf },
+    #[cfg(target_os = "android")]
+    Service(PathBuf),
+}
+
+/// El proceso que lee ahora, para poder cerrarlo desde fuera.
+#[cfg(not(target_os = "android"))]
+type Running = Arc<Mutex<(bool, Option<Child>)>>;
 
 struct Process {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    #[cfg(not(target_os = "android"))]
+    running: Running,
+    input: Box<dyn Write + Send>,
+    output: Box<dyn BufRead + Send>,
 }
 
+#[cfg(not(target_os = "android"))]
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill(&mut self.running.lock().unwrap_or_else(|e| e.into_inner()).1);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn kill(child: &mut Option<Child>) {
+    if let Some(mut child) = child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
 impl Process {
-    fn start(python: &PathBuf, script: &PathBuf) -> Result<Self> {
+    /// El servicio tarda unos segundos en arrancar, o en volver si Android lo cerró.
+    #[cfg(target_os = "android")]
+    fn start(source: &Source) -> Result<Self> {
+        use std::os::unix::net::UnixStream;
+        let Source::Service(path) = source;
+        let start = std::time::Instant::now();
+        let stream = loop {
+            match UnixStream::connect(path) {
+                Ok(stream) => break stream,
+                Err(e) if start.elapsed().as_secs() > 90 => return Err(format!("El lector no respondió: {e}")),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(300)),
+            }
+        };
+        let output = Box::new(BufReader::new(stream.try_clone().map_err(|e| e.to_string())?));
+        let mut process = Process { input: Box::new(stream), output };
+        process.answer()?;
+        Ok(process)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn start(source: &Source, running: &Running) -> Result<Self> {
+        let mut slot = running.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.0 {
+            return Err("El lector está detenido".into());
+        }
+        let Source::Program { python, script } = source;
         if !python.exists() {
             return Err("Falta el lector de partituras (reader/.venv)".into());
         }
@@ -62,9 +112,11 @@ impl Process {
             command.creation_flags(0x0800_0000 | 0x0000_4000);
         }
         let mut child = command.spawn().map_err(|e| format!("No se pudo iniciar el lector: {e}"))?;
-        let input = child.stdin.take().ok_or("Lector sin entrada")?;
-        let output = BufReader::new(child.stdout.take().ok_or("Lector sin salida")?);
-        let mut process = Process { child, input, output };
+        let input = Box::new(child.stdin.take().ok_or("Lector sin entrada")?);
+        let output = Box::new(BufReader::new(child.stdout.take().ok_or("Lector sin salida")?));
+        slot.1 = Some(child);
+        drop(slot);
+        let mut process = Process { running: running.clone(), input, output };
         process.answer()?;
         Ok(process)
     }
@@ -95,12 +147,15 @@ impl Process {
 impl Reader {
     pub fn new(
         library: Arc<Library>,
-        python: PathBuf,
-        script: PathBuf,
+        source: Source,
         notify: impl Fn(Progress, Option<&Page>) + Send + 'static,
     ) -> Self {
         let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
         let shared = queue.clone();
+        #[cfg(not(target_os = "android"))]
+        let running = Running::default();
+        #[cfg(not(target_os = "android"))]
+        let slot = running.clone();
         std::thread::Builder::new()
             .name("atril-lector".into())
             .spawn(move || {
@@ -117,10 +172,27 @@ impl Reader {
                     };
                     let result = (|| {
                         if process.is_none() {
-                            process = Some(Process::start(&python, &script)?);
+                            #[cfg(target_os = "android")]
+                            let started = Process::start(&source);
+                            #[cfg(not(target_os = "android"))]
+                            let started = Process::start(&source, &slot);
+                            process = Some(started?);
                         }
                         read(process.as_mut().ok_or("Sin lector")?, &library, &piece, index, tell)
                     })();
+                    // Se cerró a propósito: la página queda pendiente para cuando Atril vuelva a abrir.
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let stopped = || slot.lock().unwrap_or_else(|e| e.into_inner()).0;
+                        if result.is_err() && stopped() {
+                            process = None;
+                            while stopped() {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            shared.0.lock().unwrap_or_else(|e| e.into_inner()).current = None;
+                            continue;
+                        }
+                    }
                     match result {
                         // La pieza pudo ir a la papelera mientras se leía.
                         _ if library.piece(&piece).is_err() => {}
@@ -138,7 +210,21 @@ impl Reader {
                 }
             })
             .expect("no se pudo crear el hilo del lector");
-        Self { queue }
+        Self {
+            queue,
+            #[cfg(not(target_os = "android"))]
+            running,
+        }
+    }
+
+    /// Cierra el lector y no lo deja volver: Windows no puede reemplazar archivos en uso.
+    #[cfg(not(target_os = "android"))]
+    pub fn stop(&self, stopped: bool) {
+        let mut slot = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        slot.0 = stopped;
+        if stopped {
+            kill(&mut slot.1);
+        }
     }
 
     pub fn request(&self, piece: &str) {

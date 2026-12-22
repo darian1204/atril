@@ -13,4 +13,6 @@ cp -r .venv/Lib/site-packages python/Lib/site-packages
 redist=$(ls -d "/c/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Redist/MSVC/"*/x64/Microsoft.VC*.CRT | tail -1)
 cp "$redist"/{msvcp140,msvcp140_1,vcruntime140,vcruntime140_1}.dll python/
 ./python/python.exe -c "import onnxruntime, homr, cv2; print('Lector listo')"
+# Identifica al lector: si no cambió, la actualización no lo vuelve a descargar.
+(cd python && find . -type f -not -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16) > python/lector.id
 du -sh python

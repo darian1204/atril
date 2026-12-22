@@ -1,10 +1,12 @@
-"""Lector de partituras de Atril para la PC.
+"""Lector de partituras de Atril.
 
 Uses homr (https://github.com/liebharc/homr), licensed under AGPL-3.0.
 
 Recibe por stdin una petición JSON por línea: {"image", "out", "times"}.
 Escribe <out>.musicxml y <out>.json (cabezas de nota, barras y pentagramas en
 coordenadas de la imagen) y contesta por stdout con una línea JSON.
+
+En la tablet `android/servicio.py` llama a `serve` con un socket en vez de stdin y stdout.
 """
 
 import json
@@ -108,11 +110,13 @@ def read_page(image, out, times):
     return last_time_signatures(xml), printed
 
 
-def main():
+def serve(requests, answers):
+    global protocol
+    protocol = answers
     ort.set_default_logger_severity(3)
     homr_main.download_weights(False, False, False)
     say(ready=True)
-    for line in sys.stdin:
+    for line in requests:
         if not line.strip():
             continue
         request = json.loads(line)
@@ -129,4 +133,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    serve(sys.stdin, protocol)
