@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "resources": {
+      "../reader/python/": "reader/python/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "Spanish"
+        ],
+        "compression": "zlib"
+      }
+    }
+  }
+}

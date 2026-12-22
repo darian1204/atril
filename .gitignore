@@ -1,0 +1,9 @@
+target/
+node_modules/
+dist/
+reader/.venv/
+reader/__pycache__/
+vendor/
+assets/*.sf2
+src-tauri/gen/
+reader/python/
