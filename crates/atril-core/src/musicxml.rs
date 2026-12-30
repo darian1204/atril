@@ -2,6 +2,7 @@
 
 use crate::model::*;
 use roxmltree::{Document, Node};
+use std::collections::HashMap;
 
 fn text<'a>(node: Node<'a, '_>, tag: &str) -> Option<&'a str> {
     node.children().find(|c| c.has_tag_name(tag)).and_then(|c| c.text()).map(str::trim)
@@ -53,6 +54,7 @@ pub fn parse(xml: &str) -> Result<Page, String> {
         let mut velocity = 82u8;
         let mut ending: Vec<u8> = Vec::new();
         let mut open_slurs = 0i32;
+        let mut clef_octaves: HashMap<u8, i8> = HashMap::new();
 
         for (index, measure) in node.children().filter(|n| n.has_tag_name("measure")).enumerate() {
             let mut position = 0i64;
@@ -72,6 +74,14 @@ pub fn parse(xml: &str) -> Result<Page, String> {
                         }
                         if let Some(key) = item.children().find(|c| c.has_tag_name("key")) {
                             fifths = number(key, "fifths").unwrap_or(fifths);
+                        }
+                        for clef in item.children().filter(|c| c.has_tag_name("clef")) {
+                            let staff = clef
+                                .attribute("number")
+                                .and_then(|v| v.trim().parse::<u8>().ok())
+                                .unwrap_or(1)
+                                .saturating_sub(1);
+                            clef_octaves.insert(staff, number::<i8>(clef, "clef-octave-change").unwrap_or(0));
                         }
                     }
                     "backup" => position -= number::<i64>(item, "duration").unwrap_or(0) * TPQ / division,
@@ -138,11 +148,12 @@ pub fn parse(xml: &str) -> Result<Page, String> {
                         let tuplet = item.children().find(|c| c.has_tag_name("time-modification")).and_then(|t| {
                             Some((number(t, "actual-notes")?, number(t, "normal-notes")?))
                         });
+                        let staff = number::<u8>(item, "staff").unwrap_or(1).saturating_sub(1);
                         page.notes.push(Note {
                             id: page.next_id,
                             measure: index,
                             part,
-                            staff: number::<u8>(item, "staff").unwrap_or(1).saturating_sub(1),
+                            staff,
                             voice: number(item, "voice").unwrap_or(1),
                             onset,
                             dur: if grace { 0 } else { dur },
@@ -151,11 +162,13 @@ pub fn parse(xml: &str) -> Result<Page, String> {
                             tuplet,
                             pitch,
                             silenced: None,
+                            clef_octave: clef_octaves.get(&staff).copied().unwrap_or(0),
                             grace,
                             trill: has(item, "trill-mark"),
                             mordent: has(item, "mordent") || has(item, "inverted-mordent"),
                             tie_start: tie("start"),
                             tie_stop: tie("stop"),
+                            untied: false,
                             staccato: has(item, "staccato") || has(item, "staccatissimo"),
                             tenuto: has(item, "tenuto"),
                             accent: has(item, "accent") || has(item, "strong-accent"),

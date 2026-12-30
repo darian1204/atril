@@ -10,7 +10,7 @@ fn font() -> &'static Arc<rustysynth::SoundFont> {
     static FONT: OnceLock<Arc<rustysynth::SoundFont>> = OnceLock::new();
     FONT.get_or_init(|| {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/GeneralUser-GS.sf2");
-        Arc::new(rustysynth::SoundFont::new(&mut std::fs::File::open(path).unwrap()).unwrap())
+        atril_audio::load_font(path).unwrap()
     })
 }
 
@@ -284,4 +284,261 @@ fn metronome_skips_the_amplifier() {
     let (a, b) = (clicks(0), clicks(electric));
     assert!(rms(&a) > 0.005);
     assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-3));
+}
+
+/// Cambiar de la eléctrica con amplificador (27) a la del banco (30) quita el amplificador; ambas suenan distinto.
+#[test]
+fn switching_electric_guitars_drops_the_amplifier() {
+    let program = |name| INSTRUMENTS.iter().find(|i| i.0 == name).unwrap().1;
+    let (atril, bank) = (program("guitarra-electrica"), program("guitarra-electrica-banco"));
+    assert_eq!((atril, bank), (27, 30));
+    let play = |mut r: Renderer| {
+        r.apply(Command::Play { count_in: 0, until: None });
+        render(&mut r, 1.0)
+    };
+    let mut switched = renderer(atril);
+    switched.apply(Command::Program(bank));
+    let (a, b, c) = (play(renderer(atril)), play(renderer(bank)), play(switched));
+    assert!(rms(&a) > 0.005 && rms(&b) > 0.005);
+    assert_eq!(c, b, "el amplificador siguió activo al cambiar de 27 a 30");
+    let diff = rms(&a.iter().zip(&b).map(|(x, y)| x - y).collect::<Vec<_>>());
+    assert!(diff > 0.01, "las dos eléctricas suenan igual: {diff}");
+}
+
+fn sustained_timeline(key: u8, beats: i64, velocity: u8) -> Arc<timeline::Timeline> {
+    let end = beats * TPQ;
+    let events = vec![
+        timeline::Event { tick: 0, velocity, key, staff: 0 },
+        timeline::Event { tick: end, velocity: 0, key, staff: 0 },
+    ];
+    Arc::new(timeline::Timeline { events, end, ..Default::default() })
+}
+
+/// El violín agudo queda afinado a menos de 12 cents tras corregir el SoundFont en memoria.
+#[test]
+fn high_violin_is_in_tune() {
+    let measure_cents = |key: u8| {
+        let mut r = Renderer::new(font(), RATE).unwrap();
+        r.apply(Command::Load(sustained_timeline(key, 3, 95)));
+        r.apply(Command::Tempo(60.0));
+        r.apply(Command::Program(40));
+        r.apply(Command::Play { count_in: 0, until: None });
+        let s = render(&mut r, 2.5);
+        let target = 440.0 * 2f64.powf((key as f64 - 69.0) / 12.0);
+        let period = RATE as f64 / target;
+        let lo = (period * 0.85).floor().max(2.0) as usize;
+        let hi = (period * 1.15).ceil() as usize;
+        // Autocorrelación en ventanas cortas (~40 ms) con interpolación parabólica: promedia el vibrato.
+        let win = RATE as usize / 25;
+        let step = win / 2;
+        let body = &s[(RATE as usize / 2)..(RATE as usize * 2)];
+        let (mut sum, mut count) = (0.0, 0usize);
+        for start in (0..body.len() - win).step_by(step) {
+            let seg = &body[start..start + win];
+            let ac = |lag: usize| -> f64 {
+                seg[..win - hi].iter().zip(&seg[lag..lag + win - hi]).map(|(a, b)| *a as f64 * *b as f64).sum()
+            };
+            let values: Vec<f64> = (lo..=hi).map(ac).collect();
+            let Some((bi, _)) = values
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(values.len().saturating_sub(2))
+                .max_by(|a, b| a.1.total_cmp(b.1))
+            else {
+                continue;
+            };
+            let (y0, y1, y2) = (values[bi - 1], values[bi], values[bi + 1]);
+            let denom = y0 - 2.0 * y1 + y2;
+            let frac = if denom.abs() > 1e-12 { 0.5 * (y0 - y2) / denom } else { 0.0 };
+            let hz = RATE as f64 / ((lo + bi) as f64 + frac);
+            sum += 1200.0 * (hz / target).log2();
+            count += 1;
+        }
+        sum / count as f64
+    };
+    for key in [78u8, 83, 87, 92] {
+        let cents = measure_cents(key);
+        assert!(cents.abs() < 12.0, "violín tecla {key} desafinada: {cents:+.1} cents");
+    }
+}
+
+/// `load_font` devuelve error y nunca entra en pánico con archivos inválidos o truncados.
+#[test]
+fn load_font_rejects_invalid_files() {
+    let dir = std::env::temp_dir().join(format!("atril-font-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(atril_audio::load_font(dir.join("no-existe.sf2")).is_err());
+
+    let cases: [&[u8]; 4] = [
+        b"",
+        b"basura cualquiera",
+        b"RIFF\xff\xff\xff\xffsfbkLIST\xff\xff\xff\xffpdta",
+        b"RIFF\x18\x00\x00\x00sfbkLIST\x0c\x00\x00\x00pdtashdr\x2e\x00\x00\x00",
+    ];
+    for (i, bytes) in cases.iter().enumerate() {
+        let p = dir.join(format!("bad-{i}.sf2"));
+        std::fs::write(&p, bytes).unwrap();
+        assert!(atril_audio::load_font(&p).is_err(), "caso {i}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cambiar instrumento, recargar línea o cambiar frecuencia mientras suena mantiene las notas activas sin pegarlas.
+#[test]
+fn live_reload_program_and_rate_keep_active_notes() {
+    let d5 = sustained_timeline(74, 4, 95);
+    let d4 = sustained_timeline(62, 4, 95);
+
+    // 1. Load en medio de una nota la mantiene sonando; si empezó antes de `from` o está muteada, no suena.
+    let mut r = Renderer::new(font(), RATE).unwrap();
+    r.apply(Command::Load(d5.clone()));
+    r.apply(Command::Tempo(60.0));
+    r.apply(Command::Program(40));
+    r.apply(Command::Play { count_in: 0, until: None });
+    render(&mut r, 1.0);
+    r.apply(Command::Load(d5.clone()));
+    let after_load = render(&mut r, 0.5);
+    assert!(rms(&after_load) > 0.01, "Load cortó la nota activa: {}", rms(&after_load));
+
+    // Nota iniciada antes de `from`: Load no debe encenderla.
+    let mut late = Renderer::new(font(), RATE).unwrap();
+    late.apply(Command::Load(d5.clone()));
+    late.apply(Command::Tempo(60.0));
+    late.apply(Command::Program(40));
+    late.apply(Command::Seek(TPQ));
+    late.apply(Command::Play { count_in: 0, until: None });
+    render(&mut late, 0.2);
+    late.apply(Command::Load(d5.clone()));
+    assert!(rms(&render(&mut late, 0.4)) < 1e-4, "Load encendió una nota anterior a from");
+
+    // Mano silenciada: Load respeta mute.
+    let mut muted = Renderer::new(font(), RATE).unwrap();
+    muted.apply(Command::Load(d5.clone()));
+    muted.apply(Command::Tempo(60.0));
+    muted.apply(Command::Program(40));
+    muted.apply(Command::Mute { staff: 0, muted: true });
+    muted.apply(Command::Play { count_in: 0, until: None });
+    render(&mut muted, 0.5);
+    muted.apply(Command::Load(d5.clone()));
+    assert!(rms(&render(&mut muted, 0.4)) < 1e-4, "Load ignoró mute");
+
+    // 2. Program igual no interrumpe; Program distinto vuelve a tocar con el nuevo sonido.
+    let mut untouched = Renderer::new(font(), RATE).unwrap();
+    let mut same_prog = Renderer::new(font(), RATE).unwrap();
+    for x in [&mut untouched, &mut same_prog] {
+        x.apply(Command::Load(d5.clone()));
+        x.apply(Command::Tempo(60.0));
+        x.apply(Command::Program(0));
+        x.apply(Command::Play { count_in: 0, until: None });
+        render(x, 0.8);
+    }
+    same_prog.apply(Command::Program(0));
+    assert_eq!(render(&mut untouched, 0.5), render(&mut same_prog, 0.5), "mismo programa re-disparó la nota");
+
+    let mut changed = Renderer::new(font(), RATE).unwrap();
+    changed.apply(Command::Load(d5.clone()));
+    changed.apply(Command::Tempo(60.0));
+    changed.apply(Command::Program(0));
+    changed.apply(Command::Play { count_in: 0, until: None });
+    render(&mut changed, 0.8);
+    changed.apply(Command::Program(40));
+    let swapped = render(&mut changed, 0.6);
+    assert!(rms(&swapped) > 0.01, "cambiar programa dejó silencio");
+    let diff = rms(&swapped.iter().zip(render(&mut untouched, 0.6)).map(|(a, b)| a - b).collect::<Vec<_>>());
+    assert!(diff > 0.01, "cambiar programa no cambió el sonido");
+
+    // 3. Secuencia de src-tauri (Program -> Tempo -> Load) con cambio de transposición: suena la octava nueva y nada queda pegado.
+    let mut switched = Renderer::new(font(), RATE).unwrap();
+    switched.apply(Command::Load(d5.clone()));
+    switched.apply(Command::Tempo(60.0));
+    switched.apply(Command::Program(40));
+    switched.apply(Command::Play { count_in: 0, until: None });
+    render(&mut switched, 1.0);
+    switched.apply(Command::Program(25));
+    switched.apply(Command::Tempo(60.0));
+    switched.apply(Command::Load(d4.clone()));
+    let mid = render(&mut switched, 0.8);
+    let win = &mid[4000..28000];
+    assert!(energy(win, 293.66) > 3.0 * energy(win, 587.33), "no sonó la octava transpuesta");
+    // Al pasar el final de la nota (4 s) debe callar por completo (sin tecla 74 pegada).
+    render(&mut switched, 2.5);
+    let tail = render(&mut switched, 1.5);
+    assert!(rms(&tail[RATE as usize / 2..]) < 0.002, "quedó una nota pegada: {}", rms(&tail[RATE as usize / 2..]));
+
+    // 4. set_sample_rate en medio de una nota sostenida la mantiene sonando.
+    let mut moved = Renderer::new(font(), RATE).unwrap();
+    moved.apply(Command::Load(d5.clone()));
+    moved.apply(Command::Tempo(60.0));
+    moved.apply(Command::Program(40));
+    moved.apply(Command::Play { count_in: 0, until: None });
+    render(&mut moved, 1.0);
+    moved.set_sample_rate(font(), 48000).unwrap();
+    let (mut l, mut rr) = (vec![0.0; 24000], vec![0.0; 24000]);
+    moved.render(&mut l, &mut rr);
+    assert!(rms(&l) > 0.01, "set_sample_rate dejó silencio: {}", rms(&l));
+
+    // 5. En pausa, Program y Load no deben producir sonido.
+    let mut paused = Renderer::new(font(), RATE).unwrap();
+    paused.apply(Command::Load(d5.clone()));
+    paused.apply(Command::Tempo(60.0));
+    paused.apply(Command::Program(40));
+    paused.apply(Command::Play { count_in: 0, until: None });
+    render(&mut paused, 0.5);
+    paused.apply(Command::Pause);
+    render(&mut paused, 1.0);
+    paused.apply(Command::Program(0));
+    paused.apply(Command::Load(d5.clone()));
+    assert!(rms(&render(&mut paused, 0.5)) < 1e-3, "sonó estando en pausa");
+
+    // 6. Durante la cuenta de entrada, Load no enciende notas antes de tiempo.
+    let mut counting = Renderer::new(font(), RATE).unwrap();
+    counting.apply(Command::Load(d5.clone()));
+    counting.apply(Command::Tempo(60.0));
+    counting.apply(Command::Program(40));
+    counting.apply(Command::Play { count_in: 2, until: None });
+    render(&mut counting, 0.4);
+    counting.apply(Command::Load(d5));
+    let during_count = render(&mut counting, 0.4);
+    assert!(rms(&during_count) < 1e-3, "Load sonó durante la cuenta de entrada: {}", rms(&during_count));
+}
+
+/// La guitarra acústica (25) sube su volumen MIDI (CC7 = 127) y los demás quedan en 100.
+#[test]
+fn acoustic_guitar_uses_full_channel_volume() {
+    // Compara contra el sintetizador sin el empuje de CC7 (por defecto 100): debe sonar más fuerte.
+    let mut raw = rustysynth::Synthesizer::new(font(), &rustysynth::SynthesizerSettings::new(RATE as i32)).unwrap();
+    raw.process_midi_message(0, 0xC0, 25, 0);
+    raw.process_midi_message(0, 0xB0, 91, 40);
+    raw.note_on(0, 64, 90);
+    let (mut rl, mut rr) = (vec![0.0f32; 22050], vec![0.0f32; 22050]);
+    raw.render(&mut rl, &mut rr);
+    for s in &mut rl {
+        *s = (*s * 5.0).tanh();
+    }
+
+    // Misma nota en canal 0 y en vista previa desde Renderer.
+    let mut played = Renderer::new(font(), RATE).unwrap();
+    played.apply(Command::Load(sustained_timeline(64, 2, 90)));
+    played.apply(Command::Tempo(60.0));
+    played.apply(Command::Program(25));
+    played.apply(Command::Play { count_in: 0, until: None });
+    let ch0 = render(&mut played, 0.5);
+
+    let mut preview = Renderer::new(font(), RATE).unwrap();
+    preview.apply(Command::Program(25));
+    preview.apply(Command::Preview(64));
+    let prev = render(&mut preview, 0.5);
+
+    let base_rms = rms(&rl);
+    assert!(rms(&ch0) > base_rms * 1.3, "canal 0 sin CC7=127: {} vs {base_rms}", rms(&ch0));
+    assert!(rms(&prev) > base_rms * 1.3, "preview sin CC7=127: {} vs {base_rms}", rms(&prev));
+
+    // Al cambiar de 25 a otro instrumento, CC7 regresa a 100 (idéntico a nunca haber pasado por 25).
+    let mut back = renderer(25);
+    back.apply(Command::Program(0));
+    back.apply(Command::Play { count_in: 0, until: None });
+    let mut direct = renderer(0);
+    direct.apply(Command::Play { count_in: 0, until: None });
+    assert_eq!(render(&mut back, 0.5), render(&mut direct, 0.5), "CC7 no volvió a 100");
 }

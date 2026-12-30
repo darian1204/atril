@@ -30,10 +30,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(font: &Path) -> Result<Self, String> {
-        let mut file = std::io::BufReader::new(
-            std::fs::File::open(font).map_err(|e| format!("No se pudo abrir el banco de sonidos: {e}"))?,
-        );
-        let font = Arc::new(SoundFont::new(&mut file).map_err(|e| e.to_string())?);
+        let font = crate::load_font(font)?;
         let clock = Arc::new(Mutex::new(Clock { position: Position::default(), heard_at: Instant::now(), applied: 0 }));
         let failed = Arc::new(AtomicBool::new(false));
         let (commands, receiver) = mpsc::channel();

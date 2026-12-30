@@ -6,7 +6,7 @@ export interface Pitch { step: number; alter: number; octave: number }
 export interface Note {
   id: number; measure: number; part: number; staff: number; voice: number;
   onset: number; dur: number; figure: number; dots: number; tuplet: [number, number] | null;
-  pitch: Pitch | null; grace: boolean; trill: boolean; tieStart: boolean; x: number; y: number;
+  pitch: Pitch | null; clefOctave?: number; grace: boolean; trill: boolean; tieStart: boolean; x: number; y: number;
 }
 export interface Measure {
   system: number; beats: number; beatType: number; fifths: number; x0: number; x1: number; reviewed: boolean;
@@ -51,6 +51,7 @@ export const api = {
   list: () => invoke<PieceCard[]>("library_list"),
   importDoc: (path: string) => invoke<Doc>("doc_import", { path }),
   thumb: (doc: string, page: number) => invoke<string>("doc_thumb", { doc, page }),
+  discardDoc: (id: string) => invoke<void>("doc_discard", { id }),
   create: (doc: string, title: string, pages: number[]) => invoke<Piece>("piece_create", { doc, title, pages }),
   rename: (id: string, title: string) => invoke<void>("piece_rename", { id, title }),
   discard: (id: string) => invoke<void>("piece_discard", { id }),
@@ -71,6 +72,6 @@ export const api = {
   mute: (staff: number, muted: boolean) => invoke<void>("mute", { staff, muted }),
   metronome: (on: boolean) => invoke<void>("metronome", { on }),
   volume: (value: number) => invoke<void>("volume", { value }),
-  preview: (midi: number) => invoke<void>("preview", { midi }),
+  preview: (midi: number, clefOctave = 0) => invoke<void>("preview", { midi, clefOctave }),
   position: () => invoke<Position>("position"),
 };

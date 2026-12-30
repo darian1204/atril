@@ -59,6 +59,7 @@ impl Position {
 
 const CLICK_CHANNEL: i32 = 9;
 const PREVIEW_CHANNEL: i32 = 2;
+const ACOUSTIC: i32 = 25;
 
 pub struct Renderer {
     synth: Synthesizer,
@@ -80,6 +81,8 @@ pub struct Renderer {
     bpm: f64,
     region: Option<(i64, i64)>,
     muted: [bool; 2],
+    /// Velocidad de cada tecla activa por canal (0 = apagada).
+    active: [[u8; 128]; 2],
     metronome: bool,
     volume: f32,
     program: i32,
@@ -97,7 +100,7 @@ fn synth(font: &Arc<SoundFont>, sample_rate: u32) -> Result<Synthesizer, String>
 
 impl Renderer {
     pub fn new(font: &Arc<SoundFont>, sample_rate: u32) -> Result<Self, String> {
-        Ok(Self {
+        let mut renderer = Self {
             synth: synth(font, sample_rate)?,
             clicks: synth(font, sample_rate)?,
             amp: None,
@@ -114,6 +117,7 @@ impl Renderer {
             bpm: 80.0,
             region: None,
             muted: [false; 2],
+            active: [[0; 128]; 2],
             metronome: false,
             volume: 1.0,
             program: 0,
@@ -121,7 +125,9 @@ impl Renderer {
             lead_beat: TPQ as f64,
             preview: None,
             finished: 0,
-        })
+        };
+        renderer.configure_program();
+        Ok(renderer)
     }
 
     /// Cambia de frecuencia, por ejemplo al conectar audífonos, y sigue donde iba.
@@ -132,7 +138,10 @@ impl Renderer {
             self.amp = None;
             self.sample_rate = sample_rate as f64;
             self.preview = None;
-            self.apply(Command::Program(self.program));
+            self.configure_program();
+            if self.playing && self.lead <= 0.0 {
+                self.replay_active();
+            }
         }
         Ok(())
     }
@@ -167,10 +176,67 @@ impl Renderer {
         self.bpm / 60.0 * TPQ as f64
     }
 
-    fn seek(&mut self, tick: f64) {
+    fn configure_program(&mut self) {
+        let program = self.program;
+        for channel in [0, 1, PREVIEW_CHANNEL] {
+            self.synth.process_midi_message(channel, 0xC0, program, 0);
+            // El eco del sintetizador ensucia la distorsión; el amplificador pone el suyo.
+            self.synth.process_midi_message(channel, 0xB0, 91, if program == ELECTRIC { 0 } else { 40 });
+            // La guitarra acústica suena baja; 127 la acerca al resto.
+            self.synth.process_midi_message(channel, 0xB0, 7, if program == ACOUSTIC { 127 } else { 100 });
+        }
+        if program != ELECTRIC {
+            self.amp = None;
+        } else if self.amp.is_none() {
+            self.amp = Some(Amp::new(self.sample_rate as u32));
+        }
+    }
+
+    fn silence(&mut self) {
         for channel in 0..2 {
             self.synth.note_off_all_channel(channel, false);
+            self.active[channel as usize].fill(0);
         }
+    }
+
+    fn replay_active(&mut self) {
+        for channel in 0..2 {
+            if self.muted[channel] {
+                continue;
+            }
+            for key in 0..128 {
+                let velocity = self.active[channel][key];
+                if velocity > 0 {
+                    self.synth.note_on(channel as i32, key as i32, velocity as i32);
+                }
+            }
+        }
+    }
+
+    /// Teclas que deben sonar justo antes de `until_event`, solo de notas que empezaron en `from` o después.
+    fn wanted_active(&self, from: i64, until_event: usize) -> [[u8; 128]; 2] {
+        let mut wanted = [[0u8; 128]; 2];
+        let start = self.timeline.events.partition_point(|e| e.tick < from);
+        if start >= until_event {
+            return wanted;
+        }
+        for e in &self.timeline.events[start..until_event] {
+            let channel = e.staff.min(1) as usize;
+            let key = e.key as usize;
+            if key >= 128 {
+                continue;
+            }
+            if e.velocity == 0 {
+                wanted[channel][key] = 0;
+            } else if !self.muted[channel] {
+                wanted[channel][key] = e.velocity;
+            }
+        }
+        wanted
+    }
+
+    fn seek(&mut self, tick: f64) {
+        self.silence();
         self.tick = tick.clamp(0.0, self.timeline.end as f64);
         (self.from, self.wrapped) = (self.tick, false);
         let at = self.tick.ceil() as i64;
@@ -182,9 +248,29 @@ impl Renderer {
         match command {
             Command::Load(timeline) => {
                 self.timeline = timeline;
-                let (from, wrapped) = (self.from, self.wrapped);
-                self.seek(self.tick);
-                (self.from, self.wrapped) = (from.min(self.tick), wrapped);
+                self.tick = self.tick.clamp(0.0, self.timeline.end as f64);
+                self.from = self.from.min(self.tick);
+                let at = self.tick.ceil() as i64;
+                self.next_event = self.timeline.events.partition_point(|e| e.tick < at);
+                self.next_click = self.timeline.clicks.partition_point(|c| c.tick < at);
+                let stop = self.until.or(self.repeating().map(|r| r.1)).unwrap_or(self.timeline.end) as f64;
+                if self.playing && self.lead <= 0.0 && self.tick < stop {
+                    let wanted = self.wanted_active(self.from.ceil() as i64, self.next_event);
+                    for channel in 0..2 {
+                        for key in 0..128 {
+                            let was = self.active[channel][key];
+                            let now = wanted[channel][key];
+                            if was > 0 && now == 0 {
+                                self.synth.note_off(channel as i32, key as i32);
+                            } else if was == 0 && now > 0 {
+                                self.synth.note_on(channel as i32, key as i32, now as i32);
+                            }
+                            self.active[channel][key] = now;
+                        }
+                    }
+                } else {
+                    self.silence();
+                }
             }
             Command::Play { count_in, until } => {
                 self.until = until;
@@ -217,16 +303,16 @@ impl Renderer {
             }
             Command::Tempo(bpm) => self.bpm = bpm.clamp(5.0, 600.0),
             Command::Program(program) => {
-                self.program = program;
-                for channel in [0, 1, PREVIEW_CHANNEL] {
-                    self.synth.process_midi_message(channel, 0xC0, program, 0);
-                    // El eco del sintetizador ensucia la distorsión; el amplificador pone el suyo.
-                    self.synth.process_midi_message(channel, 0xB0, 91, if program == ELECTRIC { 0 } else { 40 });
+                if program == self.program {
+                    return;
                 }
-                if program != ELECTRIC {
-                    self.amp = None;
-                } else if self.amp.is_none() {
-                    self.amp = Some(Amp::new(self.sample_rate as u32));
+                self.program = program;
+                for channel in 0..2 {
+                    self.synth.note_off_all_channel(channel, false);
+                }
+                self.configure_program();
+                if self.playing && self.lead <= 0.0 {
+                    self.replay_active();
                 }
             }
             Command::Loop(region) => {
@@ -242,6 +328,7 @@ impl Renderer {
                 self.muted[staff as usize] = muted;
                 if muted {
                     self.synth.note_off_all_channel(staff as i32, false);
+                    self.active[staff as usize].fill(0);
                 }
             }
             Command::Metronome(on) => self.metronome = on,
@@ -264,11 +351,18 @@ impl Renderer {
         let now = self.tick + 1e-6;
         let timeline = self.timeline.clone();
         while let Some(e) = timeline.events.get(self.next_event).filter(|e| e.tick as f64 <= now) {
-            let channel = e.staff.min(1) as i32;
+            let channel = e.staff.min(1) as usize;
+            let key = e.key as usize;
             if e.velocity == 0 {
-                self.synth.note_off(channel, e.key as i32);
-            } else if !self.muted[channel as usize] {
-                self.synth.note_on(channel, e.key as i32, e.velocity as i32);
+                self.synth.note_off(channel as i32, e.key as i32);
+                if key < 128 {
+                    self.active[channel][key] = 0;
+                }
+            } else if !self.muted[channel] {
+                self.synth.note_on(channel as i32, e.key as i32, e.velocity as i32);
+                if key < 128 {
+                    self.active[channel][key] = e.velocity;
+                }
             }
             self.next_event += 1;
         }
@@ -315,9 +409,7 @@ impl Renderer {
                             if self.until.take().is_none() {
                                 self.finished += 1;
                             }
-                            for channel in 0..2 {
-                                self.synth.note_off_all_channel(channel, false);
-                            }
+                            self.silence();
                             continue;
                         }
                     }

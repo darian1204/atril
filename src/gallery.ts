@@ -74,9 +74,11 @@ export async function gallery(root: HTMLElement, enter: (id: string) => void) {
     if (next !== "grid") carousel.look(next);
   }
 
+  const fold = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLocaleLowerCase("es");
+
   function draw() {
-    const wanted = search.value.trim().toLocaleLowerCase("es");
-    const shown = cards.filter((c) => c.title.toLocaleLowerCase("es").includes(wanted));
+    const wanted = fold(search.value.trim());
+    const shown = cards.filter((c) => fold(c.title).includes(wanted));
     search.hidden = cards.length < 2;
     views.node.hidden = !cards.length;
     const turning = view !== "grid" && shown.length > 0;
@@ -193,7 +195,11 @@ export async function gallery(root: HTMLElement, enter: (id: string) => void) {
       h("button", { onclick: () => create(true) }, "Agregar y elegir otra"),
       h("button", { class: "primary", onclick: () => create(false) }, "Agregar y abrir"),
     ], true);
-    node.addEventListener("close", () => { seen.disconnect(); if (created && root.contains(grid)) void refresh(); });
+    node.addEventListener("close", () => {
+      seen.disconnect();
+      if (!created) void api.discardDoc(doc.id).catch(() => {});
+      else if (root.contains(grid)) void refresh();
+    });
   }
 
   const stops = await Promise.all([

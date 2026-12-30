@@ -200,9 +200,10 @@ fn simple(measures: Vec<Measure>) -> Page {
     let notes = (0..measures.len())
         .map(|m| Note {
             id: m as u32, measure: m, part: 0, staff: 0, voice: 1, onset: 0, dur: TPQ * 4, figure: 0, dots: 0,
-            tuplet: None, pitch: Some(Pitch { step: 0, alter: 0, octave: 4 }), silenced: None, grace: false, trill: false,
-            mordent: false, tie_start: false, tie_stop: false, staccato: false, tenuto: false, accent: false,
-            slurred: false, fermata: false, velocity: 80, whole_measure: false, x: 0.0, y: 0.0,
+            tuplet: None, pitch: Some(Pitch { step: 0, alter: 0, octave: 4 }), silenced: None, clef_octave: 0,
+            grace: false, trill: false, mordent: false, tie_start: false, tie_stop: false, untied: false,
+            staccato: false, tenuto: false, accent: false, slurred: false, fermata: false, velocity: 80,
+            whole_measure: false, x: 0.0, y: 0.0,
         })
         .collect();
     Page { parts: vec![PartInfo { staves: 1 }], systems: vec![], measures, notes, next_id: 100 }
@@ -254,4 +255,233 @@ fn parts_stay_aligned() {
     for part in 0..3 {
         assert!(check::suspicious(&page, part, false).iter().all(|bad| !bad), "parte {part}");
     }
+}
+
+/// Clave de sol con 8 debajo: la guitarra no baja una segunda octava, pero violín y piano no cambian.
+#[test]
+fn guitar_clef_octave_avoids_double_transpose() {
+    assert_eq!(effective_transpose(-12, -1), 0);
+    assert_eq!(effective_transpose(-12, -2), 0);
+    assert_eq!(effective_transpose(-24, -1), -12);
+    assert_eq!(effective_transpose(-12, 0), -12);
+    assert_eq!(effective_transpose(0, -1), 0);
+    assert_eq!(effective_transpose(12, -1), 12);
+
+    let xml = r#"
+    <score-partwise><part id="P1"><measure number="1">
+      <attributes>
+        <divisions>1</divisions><staves>2</staves>
+        <time><beats>4</beats><beat-type>4</beat-type></time>
+        <clef number="1"><sign>G</sign><line>2</line><clef-octave-change>-1</clef-octave-change></clef>
+        <clef number="2"><sign>F</sign><line>4</line></clef>
+      </attributes>
+      <note><grace/><pitch><step>E</step><octave>4</octave></pitch><voice>1</voice><type>eighth</type><staff>1</staff></note>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><tie type="start"/><voice>1</voice><type>half</type><staff>1</staff><notations><ornaments><trill-mark/></ornaments></notations></note>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><tie type="stop"/><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <attributes><clef><sign>G</sign><line>2</line></clef></attributes>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>D</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>whole</type><staff>2</staff></note>
+    </measure></part></score-partwise>"#;
+
+    let page = musicxml::parse(xml).unwrap();
+    let octaves: Vec<(u8, i8)> = page.notes.iter().map(|n| (n.staff, n.clef_octave)).collect();
+    assert_eq!(octaves, [(0, -1), (0, -1), (0, -1), (0, 0), (1, 0)]);
+
+    // Con guitarra (-12): adorno, trino y ligada en clave 8vb quedan en altura sonante (64 y 62);
+    // tras volver a clave normal y en el segundo pentagrama sí baja una octava (50 y 38).
+    let guitar = timeline::build(&[&page], timeline::Options { transpose: -12, ..options(0) });
+    let s0: Vec<u8> = guitar.events.iter().filter(|e| e.velocity > 0 && e.staff == 0).map(|e| e.key).collect();
+    assert_eq!(s0[0], 64, "adorno bajó de más: {s0:?}");
+    assert!(s0[1..s0.len() - 1].iter().all(|&k| k == 62 || k == 64), "trino bajó de más: {s0:?}");
+    assert_eq!(*s0.last().unwrap(), 50, "tras reset de clave debe transponer: {s0:?}");
+    let s1: Vec<u8> = guitar.events.iter().filter(|e| e.velocity > 0 && e.staff == 1).map(|e| e.key).collect();
+    assert_eq!(s1, [38]);
+
+    // Violín / piano (transpose 0) no cambian.
+    let violin = timeline::build(&[&page], options(0));
+    let v0: Vec<u8> = violin.events.iter().filter(|e| e.velocity > 0 && e.staff == 0).map(|e| e.key).collect();
+    assert_eq!(v0[0], 64);
+    assert_eq!(*v0.last().unwrap(), 62);
+
+    // Compatibilidad con páginas guardadas sin los campos nuevos.
+    let json = serde_json::to_string(&page.notes[3]).unwrap();
+    assert!(!json.contains("clefOctave") && !json.contains("untied"), "{json}");
+    let back: Note = serde_json::from_str(&json).unwrap();
+    assert_eq!((back.clef_octave, back.untied), (0, false));
+}
+
+/// Unísonos en dos o más voces nunca dejan notas activas encimadas ni cortan la más larga.
+#[test]
+fn overlapping_unisons_never_cut_long_notes() {
+    let mut page = simple(vec![Measure { beats: 4, beat_type: 4, ..Default::default() }]);
+    let base = page.notes[0].clone();
+    let note = |id, staff, voice, onset, dur, step, velocity, slurred| Note {
+        id, staff, voice, onset, dur, velocity, slurred,
+        pitch: Some(Pitch { step, alter: 0, octave: 4 }),
+        ..base.clone()
+    };
+    page.parts = vec![PartInfo { staves: 2 }];
+    page.notes = vec![
+        // Mismo inicio (do4 = 60): larga vel 80 y corta vel 105 -> una sola nota larga vel 105.
+        note(0, 0, 1, 0, TPQ * 4, 0, 80, true),
+        note(1, 0, 2, 0, TPQ, 0, 105, true),
+        // Cadena de 3 traslapadas (mi4 = 64): [0, 4), [1, 2), [2, 3) -> [0, 1), [1, 2), [2, 4).
+        note(2, 0, 1, 0, TPQ * 4, 2, 80, true),
+        note(3, 0, 2, TPQ, TPQ, 2, 90, true),
+        note(4, 0, 3, TPQ * 2, TPQ, 2, 70, true),
+        // Notas que solo se tocan (sol4 = 67): no cambian.
+        note(5, 0, 1, 0, TPQ, 4, 80, true),
+        note(6, 0, 1, TPQ, TPQ, 4, 85, true),
+        // Distinto pentagrama con misma tecla (do4 = 60 en staff 1): independiente.
+        note(7, 1, 1, 0, TPQ, 0, 75, true),
+    ];
+
+    let t = timeline::build(&[&page], options(0));
+    let spans = |staff, key| -> Vec<(i64, i64, u8)> {
+        let mut active: Option<(i64, u8)> = None;
+        let mut out = Vec::new();
+        for e in t.events.iter().filter(|e| e.staff == staff && e.key == key) {
+            if e.velocity > 0 {
+                assert!(active.is_none(), "dos notas activas a la vez en ({staff}, {key}) en {}", e.tick);
+                active = Some((e.tick, e.velocity));
+            } else {
+                let (start, vel) = active.take().expect("off sin on");
+                out.push((start, e.tick, vel));
+            }
+        }
+        assert!(active.is_none());
+        out
+    };
+
+    assert_eq!(spans(0, 60), [(0, TPQ * 4, 105)]);
+    assert_eq!(spans(0, 64), [(0, TPQ, 80), (TPQ, TPQ * 2, 90), (TPQ * 2, TPQ * 4, 70)]);
+    assert_eq!(spans(0, 67), [(0, TPQ, 80), (TPQ, TPQ * 2, 85)]);
+    assert_eq!(spans(1, 60), [(0, TPQ, 75)]);
+}
+
+/// Quitar una ligadura evita que `tie_stop` la vuelva a unir, incluso en cadenas y entre páginas.
+#[test]
+fn untie_breaks_tie_stop_chains_and_across_pages() {
+    let plain = Measure { beats: 4, beat_type: 4, ..Default::default() };
+
+    // 1. Par con tie_start + tie_stop.
+    let mut page = simple(vec![plain.clone(), plain.clone()]);
+    page.notes[0].tie_start = true;
+    page.notes[1].tie_stop = true;
+    assert_eq!(timeline::build(&[&page], options(0)).events.len(), 2);
+    edit::apply(&mut page, &edit::Edit::Tie { id: 0 }).unwrap();
+    assert!(!page.notes[0].tie_start && page.notes[0].untied);
+    // Sobrevive guardado JSON y rompe el tie_stop siguiente.
+    let saved: Page = serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+    assert_eq!(timeline::build(&[&saved], options(0)).events.len(), 4);
+    // Al volver a ligar, untied regresa a false y se vuelven a unir.
+    edit::apply(&mut page, &edit::Edit::Tie { id: 0 }).unwrap();
+    assert!(page.notes[0].tie_start && !page.notes[0].untied);
+    assert_eq!(timeline::build(&[&page], options(0)).events.len(), 2);
+
+    // 2. Cadena de 3: A -> B -> C; al soltar B, A+B siguen unidas y C se separa.
+    let mut chain = simple(vec![plain.clone(), plain.clone(), plain.clone()]);
+    chain.notes[0].tie_start = true;
+    chain.notes[1].tie_stop = true;
+    chain.notes[1].tie_start = true;
+    chain.notes[2].tie_stop = true;
+    assert_eq!(timeline::build(&[&chain], options(0)).events.len(), 2);
+    edit::apply(&mut chain, &edit::Edit::Tie { id: 1 }).unwrap();
+    let t = timeline::build(&[&chain], options(0));
+    assert_eq!(t.events.len(), 4);
+    assert!(t.events[1].tick > TPQ * 7 && t.events[2].tick == TPQ * 8);
+
+    // 3. Entre páginas: la última nota suelta no se pega con el tie_stop de la página siguiente.
+    let mut p0 = simple(vec![plain.clone()]);
+    let mut p1 = simple(vec![plain.clone()]);
+    p0.notes[0].tie_start = true;
+    p1.notes[0].tie_stop = true;
+    edit::apply(&mut p0, &edit::Edit::Tie { id: 0 }).unwrap();
+    assert_eq!(timeline::build(&[&p0, &p1], options(0)).events.len(), 4);
+
+    // 4. Rest, InsertAfter y AddToChord limpian untied.
+    let mut clean = simple(vec![plain]);
+    clean.notes[0].tie_start = true;
+    edit::apply(&mut clean, &edit::Edit::Tie { id: 0 }).unwrap();
+    assert!(clean.notes[0].untied);
+    let ins = edit::apply(&mut clean, &edit::Edit::InsertAfter { id: 0 }).unwrap().unwrap();
+    assert!(!clean.note(ins).unwrap().untied);
+    let chord = edit::apply(&mut clean, &edit::Edit::AddToChord { id: 0 }).unwrap().unwrap();
+    assert!(!clean.note(chord).unwrap().untied);
+    edit::apply(&mut clean, &edit::Edit::Rest { id: 0 }).unwrap();
+    assert!(!clean.note(0).unwrap().untied);
+}
+
+/// Tercera casilla y casilla combinada "1,2" + "3", con y sin repeticiones.
+#[test]
+fn third_ending_and_combined_endings() {
+    let m = |rs: bool, re: bool, e: &[u8]| Measure {
+        beats: 4, beat_type: 4, repeat_start: rs, repeat_end: re, endings: e.to_vec(), ..Default::default()
+    };
+    let order = |page: &Page, repeats| -> Vec<usize> {
+        timeline::build(&[page], timeline::Options { repeats, ..options(0) }).steps.iter().map(|s| s.measure).collect()
+    };
+
+    let three = simple(vec![
+        m(true, false, &[]),
+        m(false, true, &[1]),
+        m(false, true, &[2]),
+        m(false, false, &[3]),
+        m(false, false, &[]),
+    ]);
+    assert_eq!(order(&three, true), [0, 1, 0, 2, 0, 3, 4]);
+    assert_eq!(order(&three, false), [0, 3, 4]);
+
+    let combined = simple(vec![m(true, false, &[]), m(false, true, &[1, 2]), m(false, false, &[3])]);
+    assert_eq!(order(&combined, true), [0, 1, 0, 1, 0, 2]);
+    assert_eq!(order(&combined, false), [0, 2]);
+}
+
+/// El metrónomo solo arrastra el compás cuando el siguiente lo completa; si no, vuelve a tiempo fuerte.
+#[test]
+fn metronome_resets_after_unpaired_short_measure() {
+    let page_with = |lens: &[i64], repeat_end_at: Option<usize>| -> Page {
+        let measures: Vec<Measure> = (0..lens.len())
+            .map(|i| Measure { beats: 4, beat_type: 4, repeat_end: repeat_end_at == Some(i), ..Default::default() })
+            .collect();
+        let mut page = simple(measures);
+        for (i, &beats) in lens.iter().enumerate() {
+            page.notes[i].dur = beats * TPQ;
+        }
+        page
+    };
+    let strong_beats = |page: &Page| -> Vec<i64> {
+        timeline::build(&[page], options(0))
+            .clicks
+            .into_iter()
+            .filter(|c| c.strong)
+            .map(|c| c.tick / TPQ)
+            .collect()
+    };
+
+    // Compás corto suelto (4, 3, 4, 4): tiempos fuertes en cada inicio de compás.
+    assert_eq!(strong_beats(&page_with(&[4, 3, 4, 4], None)), [0, 4, 7, 11]);
+    // Anacrusa inicial (1, 4, 4): el primer pulso no es fuerte.
+    let pickup = timeline::build(&[&page_with(&[1, 4, 4], None)], options(0));
+    assert!(!pickup.clicks[0].strong);
+    assert_eq!(
+        pickup.clicks.iter().filter(|c| c.strong).map(|c| c.tick / TPQ).collect::<Vec<_>>(),
+        [1, 5]
+    );
+    // Compás partido en 3 + 1 por una repetición: mantiene el pulso fuerte en el cambio.
+    let split = page_with(&[1, 4, 3], Some(2));
+    // Orden: 0(1), 1(4), 2(3), 0(1), 1(4), 2(3) -> fuertes en 1, 5, 9, 13.
+    assert_eq!(strong_beats(&split), [1, 5, 9, 13]);
+}
+
+/// `Edit::Time` rechaza compases fuera de 1..=24.
+#[test]
+fn time_edit_rejects_invalid_beats() {
+    let mut page = simple(vec![Measure { beats: 4, beat_type: 4, ..Default::default() }]);
+    assert!(edit::apply(&mut page, &edit::Edit::Time { measure: 0, beats: 0, beat_type: 4 }).is_err());
+    assert!(edit::apply(&mut page, &edit::Edit::Time { measure: 0, beats: 25, beat_type: 4 }).is_err());
+    assert!(edit::apply(&mut page, &edit::Edit::Time { measure: 0, beats: 1, beat_type: 4 }).is_ok());
+    assert!(edit::apply(&mut page, &edit::Edit::Time { measure: 0, beats: 24, beat_type: 8 }).is_ok());
+    assert_eq!((page.measures[0].beats, page.measures[0].beat_type), (24, 8));
 }

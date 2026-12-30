@@ -6,7 +6,7 @@ import { dialog, fail, figure, h, icon, plural, segmented, toast } from "./ui";
 
 const INSTRUMENTS: [string, string][] = [
   ["violin", "Violín"], ["piano", "Piano"], ["guitarra-acustica", "Guitarra acústica"],
-  ["guitarra-electrica", "Guitarra eléctrica"], ["bajo", "Bajo"],
+  ["guitarra-electrica", "Eléctrica Atril"], ["guitarra-electrica-banco", "Eléctrica clásica"], ["bajo", "Bajo"],
 ];
 const FIGURES = ["Redonda", "Blanca", "Negra", "Corchea", "Semicorchea", "Fusa", "Semifusa"];
 const NAMES = ["Do", "Re", "Mi", "Fa", "Sol", "La", "Si"];
@@ -436,7 +436,7 @@ export async function player(root: HTMLElement, id: string, exit: () => void) {
     if (n) focus = { page, measure: n.measure };
     redraw(before, old, focus);
     const key = n && midi(n);
-    if (sound && key !== null) void api.preview(key);
+    if (sound && n && key !== null) void api.preview(key, n.clefOctave ?? 0);
   }
 
   function focusOn(place: Place, reveal = false) {
@@ -460,7 +460,7 @@ export async function player(root: HTMLElement, id: string, exit: () => void) {
       drawPage(index);
       paint();
       const n = current(), key = n && midi(n);
-      if (sound && key !== null) void api.preview(key);
+      if (sound && n && key !== null) void api.preview(key, n.clefOctave ?? 0);
       await prepare();
     } catch (e) { fail(e); } finally { changing = false; }
   }
@@ -579,15 +579,32 @@ export async function player(root: HTMLElement, id: string, exit: () => void) {
     const m = measureOf(focus);
     if (!m) return;
     const place = focus;
-    const beats = h("input", { type: "number", min: 1, max: 24, value: m.beats, "aria-label": "Tiempos por compás" });
+    const beats = h("input", { type: "number", min: 1, max: 24, step: 1, value: m.beats, "aria-label": "Tiempos por compás" });
     const type = h("select", { "aria-label": "Figura de cada tiempo" }, ...[2, 4, 8, 16].map((v) => h("option", { value: v, selected: v === m.beatType }, String(v))));
-    const node = dialog("Métrica", [h("div", { class: "time" }, beats, "/", type), h("p", {}, "Cambia desde este compás hasta el siguiente cambio de métrica de la página.")], [
+    const error = h("p", { class: "danger", hidden: true, role: "alert" });
+    const save = () => {
+      const raw = beats.value.trim();
+      const value = Number(raw);
+      if (!/^\d+$/.test(raw) || value < 1 || value > 24) {
+        error.textContent = "Escribe un número entero entre 1 y 24.";
+        error.hidden = false;
+        beats.focus();
+        return;
+      }
+      node.close();
+      void change(() => api.edit(place.page, { op: "time", measure: place.measure, beats: value, beat_type: Number(type.value) }));
+    };
+    beats.addEventListener("input", () => { error.hidden = true; });
+    beats.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+    const node = dialog("Métrica", [
+      h("div", { class: "time" }, beats, "/", type),
+      error,
+      h("p", {}, "Cambia desde este compás hasta el siguiente cambio de métrica de la página."),
+    ], [
       h("button", { onclick: () => node.close() }, "Cancelar"),
-      h("button", { class: "primary", onclick: () => {
-        node.close();
-        void change(() => api.edit(place.page, { op: "time", measure: place.measure, beats: Number(beats.value) || 4, beat_type: Number(type.value) }));
-      } }, "Cambiar"),
+      h("button", { class: "primary", onclick: save }, "Cambiar"),
     ]);
+    beats.select();
   }
 
   // ---------- La línea ----------

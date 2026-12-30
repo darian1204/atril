@@ -152,6 +152,11 @@ fn doc_thumb(app: State<App>, doc: String, page: usize) -> Result<PathBuf> {
 }
 
 #[tauri::command(async)]
+fn doc_discard(app: State<App>, id: String) -> Result<()> {
+    app.library.discard_doc(&id)
+}
+
+#[tauri::command(async)]
 fn piece_create(app: State<App>, doc: String, title: String, pages: Vec<usize>) -> Result<Piece> {
     let piece = app.library.create_piece(&doc, &title, pages)?;
     app.reader.request(&piece.id);
@@ -210,7 +215,7 @@ fn piece_close(app: State<App>) {
 /// Vuelve a leer una página que falló.
 #[tauri::command(async)]
 fn page_retry(app: State<App>, id: String, index: usize) -> Result<()> {
-    let _ = std::fs::remove_file(app.library.page_path(&id, index)?.with_extension("error"));
+    app.library.retry_page(&id, index)?;
     app.reader.request(&id);
     Ok(())
 }
@@ -376,13 +381,14 @@ fn volume(app: State<App>, value: f32) {
 
 /// Suena una nota escrita con el instrumento actual.
 #[tauri::command]
-fn preview(app: State<App>, midi: i32) {
+fn preview(app: State<App>, midi: i32, clef_octave: Option<i8>) {
     let transpose = app
         .open()
         .as_ref()
         .and_then(|o| INSTRUMENTS.iter().find(|i| i.0 == o.piece.instrument))
         .map_or(0, |i| i.2);
-    app.send(Command::Preview((midi + transpose).clamp(0, 127) as u8));
+    let shift = atril_core::effective_transpose(transpose, clef_octave.unwrap_or(0));
+    app.send(Command::Preview((midi + shift).clamp(0, 127) as u8));
 }
 
 #[tauri::command]
@@ -487,6 +493,13 @@ pub fn run() {
                 },
             );
             library.refresh_old_readings()?;
+            // Limpieza de documentos huérfanos y cachés de la papelera en segundo plano.
+            let clean = library.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = clean.clean_docs() {
+                    eprintln!("limpieza de documentos: {e}");
+                }
+            });
             // Retoma lo que quedó a medias al cerrar; la más reciente se lee primero.
             for card in library.list()?.iter().rev().filter(|c| c.read < c.piece.pages.len()) {
                 reader.request(&card.piece.id);
@@ -496,9 +509,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            library_list, doc_import, doc_thumb, piece_create, piece_rename, piece_discard, piece_open, piece_close,
-            page_retry, page_reread, prepare, page_edit, page_undo, check_pages, play, pause, seek, tempo, set_loop, mute,
-            metronome, volume, preview, position,
+            library_list, doc_import, doc_thumb, doc_discard, piece_create, piece_rename, piece_discard, piece_open,
+            piece_close, page_retry, page_reread, prepare, page_edit, page_undo, check_pages, play, pause, seek, tempo,
+            set_loop, mute, metronome, volume, preview, position,
             #[cfg(not(target_os = "android"))]
             update::update_check,
             #[cfg(not(target_os = "android"))]

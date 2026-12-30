@@ -57,22 +57,38 @@ pub struct Options {
     pub bpm: f64,
 }
 
-/// Orden de los compases con repeticiones y casillas de primera y segunda vez.
+/// Orden de los compases con repeticiones y casillas.
 fn play_order(pages: &[&Page], repeats: bool) -> Vec<(usize, usize)> {
     let flat: Vec<(usize, usize)> =
         pages.iter().enumerate().flat_map(|(p, page)| (0..page.measures.len()).map(move |m| (p, m))).collect();
     if !repeats {
-        // Sin repetir se toca la última vez: se salta la primera casilla si hay segunda.
-        let has_second = |from: usize| {
-            flat[from..].iter().map(|&(p, m)| &pages[p].measures[m].endings).take(12).any(|e| e.contains(&2))
-        };
-        return (0..flat.len())
-            .filter(|&i| {
-                let e = &pages[flat[i].0].measures[flat[i].1].endings;
-                !(e.contains(&1) && !e.contains(&2) && has_second(i))
-            })
-            .map(|i| flat[i])
-            .collect();
+        // Sin repetir, de cada tramo contiguo de casillas solo se toca la última.
+        let mut out = Vec::with_capacity(flat.len());
+        let mut i = 0;
+        while i < flat.len() {
+            if pages[flat[i].0].measures[flat[i].1].endings.is_empty() {
+                out.push(flat[i]);
+                i += 1;
+            } else {
+                let end = i + flat[i..]
+                    .iter()
+                    .take_while(|&&(p, m)| !pages[p].measures[m].endings.is_empty())
+                    .count();
+                let last = flat[i..end]
+                    .iter()
+                    .flat_map(|&(p, m)| &pages[p].measures[m].endings)
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                for &item in &flat[i..end] {
+                    if pages[item.0].measures[item.1].endings.contains(&last) {
+                        out.push(item);
+                    }
+                }
+                i = end;
+            }
+        }
+        return out;
     }
     let mut out = Vec::new();
     let (mut start, mut pass, mut i) = (0, 1u8, 0);
@@ -92,8 +108,16 @@ fn play_order(pages: &[&Page], repeats: bool) -> Vec<(usize, usize)> {
         in_later_ending |= measure.endings.iter().any(|&e| e > 1) && pass > 1;
         out.push(flat[i]);
         if measure.repeat_end {
-            if pass == 1 {
-                pass = 2;
+            let has_next = pass.checked_add(1).is_some_and(|next| {
+                flat[i..]
+                    .iter()
+                    .map(|&(p, m)| &pages[p].measures[m].endings)
+                    .take_while(|e| !e.is_empty())
+                    .any(|e| e.contains(&next))
+            });
+            if pass == 1 || has_next {
+                pass = pass.saturating_add(1);
+                in_later_ending = false;
                 i = start;
                 continue;
             }
@@ -111,8 +135,9 @@ pub fn build(pages: &[&Page], options: Options) -> Timeline {
     let mut sounding: Vec<Sounding> = Vec::new();
     let mut now = 0i64;
     let mut beat_offset = 0i64;
+    let order = play_order(pages, options.repeats);
 
-    for (p, m) in play_order(pages, options.repeats) {
+    for (idx, &(p, m)) in order.iter().enumerate() {
         let page = pages[p];
         let measure = &page.measures[m];
         let part = options.part.min(page.parts.len().saturating_sub(1));
@@ -130,7 +155,15 @@ pub fn build(pages: &[&Page], options: Options) -> Timeline {
             out.clicks.push(Click { tick: now + t, strong: (beat_offset + t) % nominal == 0 });
             t += beat;
         }
-        beat_offset = if beat_offset + len < nominal { beat_offset + len } else { 0 };
+        let next_len = order.get(idx + 1).map(|&(np, nm)| {
+            let npage = pages[np];
+            let npart = options.part.min(npage.parts.len().saturating_sub(1));
+            content_len(npage, nm, npart).max(1)
+        });
+        beat_offset = match next_len {
+            Some(next) if beat_offset + len + next <= nominal => beat_offset + len,
+            _ => 0,
+        };
 
         let mut notes: Vec<&Note> = page.notes.iter().filter(|n| n.measure == m && n.part == part).collect();
         notes.sort_by_key(|n| (n.onset, !n.grace, n.id));
@@ -158,10 +191,35 @@ pub fn build(pages: &[&Page], options: Options) -> Timeline {
     out.end = now;
     finish_cursor(&mut out, pages);
 
-    for s in &sounding {
-        let len = ((s.end - s.start) as f64 * s.gate) as i64;
-        out.events.push(Event { tick: s.start, velocity: s.velocity, key: s.key, staff: s.staff });
-        out.events.push(Event { tick: s.start + len.max(1), velocity: 0, key: s.key, staff: s.staff });
+    // Resuelve unísonos traslapados en el mismo pentagrama y tecla para no cortar notas largas.
+    let mut spans: Vec<(u8, u8, i64, i64, u8)> = sounding
+        .iter()
+        .map(|s| {
+            let len = ((s.end - s.start) as f64 * s.gate) as i64;
+            (s.staff, s.key, s.start, s.start + len.max(1), s.velocity)
+        })
+        .collect();
+    spans.sort_by_key(|&(staff, key, start, _, _)| (staff, key, start));
+
+    let mut clean: Vec<(u8, u8, i64, i64, u8)> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match clean.last_mut() {
+            Some(prev) if prev.0 == span.0 && prev.1 == span.1 && prev.2 == span.2 => {
+                prev.3 = prev.3.max(span.3);
+                prev.4 = prev.4.max(span.4);
+            }
+            Some(prev) if prev.0 == span.0 && prev.1 == span.1 && span.2 < prev.3 => {
+                let prev_end = prev.3;
+                prev.3 = span.2;
+                clean.push((span.0, span.1, span.2, prev_end.max(span.3), span.4));
+            }
+            _ => clean.push(span),
+        }
+    }
+
+    for (staff, key, start, end, velocity) in clean {
+        out.events.push(Event { tick: start, velocity, key, staff });
+        out.events.push(Event { tick: end, velocity: 0, key, staff });
     }
     // Primero se apagan las notas y luego suenan las nuevas.
     out.events.sort_by_key(|e| (e.tick, e.velocity > 0));
@@ -176,10 +234,13 @@ struct Sounding {
     staff: u8,
     gate: f64,
     tied: bool,
+    untied: bool,
 }
 
 fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i64, options: Options) {
-    let key_of = |p: Pitch| (p.midi() + options.transpose).clamp(0, 127) as u8;
+    let key_of = |p: Pitch, clef_octave: i8| {
+        (p.midi() + effective_transpose(options.transpose, clef_octave)).clamp(0, 127) as u8
+    };
     // ~13 notas por segundo, sin importar el tempo.
     let quick = ((TPQ as f64 * options.bpm / 60.0 * 0.075) as i64).max(1);
 
@@ -188,7 +249,7 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
         if n.grace {
             continue;
         }
-        let key = key_of(pitch);
+        let key = key_of(pitch, n.clef_octave);
         let (mut start, mut end) = (now + n.onset, now + n.onset + n.dur);
         if n.dur <= 0 {
             continue;
@@ -204,17 +265,24 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
             0.93
         };
         let velocity = if n.accent { n.velocity.saturating_add(16).min(127) } else { n.velocity };
-        let sound = |start, end, key, gate, tied| Sounding { start, end, key, velocity, staff: n.staff, gate, tied };
+        let sound = |start, end, key, gate, tied, untied| Sounding {
+            start,
+            end,
+            key,
+            velocity,
+            staff: n.staff,
+            gate,
+            tied,
+            untied,
+        };
 
-        // Continúa una nota ligada.
-        if let Some(previous) = out
-            .iter_mut()
-            .rev()
-            .take(64)
-            .find(|s| s.key == key && s.staff == n.staff && s.end == start && (s.tied || n.tie_stop))
-        {
+        // Continúa una nota ligada, salvo si el usuario la soltó.
+        if let Some(previous) = out.iter_mut().rev().take(64).find(|s| {
+            s.key == key && s.staff == n.staff && s.end == start && !s.untied && (s.tied || n.tie_stop)
+        }) {
             previous.end = end;
             previous.tied = n.tie_start;
+            previous.untied = n.untied;
             continue;
         }
 
@@ -231,7 +299,7 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
             let each = quick.min(n.dur / (2 * graces.len() as i64));
             for g in graces.iter().rev() {
                 if let (true, Some(p)) = (first_of_chord, g.pitch) {
-                    out.push(sound(start, start + each, key_of(p), 1.0, false));
+                    out.push(sound(start, start + each, key_of(p, g.clef_octave), 1.0, false, false));
                 }
                 start += each;
             }
@@ -239,17 +307,20 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
 
         if n.trill || n.mordent {
             let d = pitch.diatonic() + if n.mordent { -1 } else { 1 };
-            let other = key_of(Pitch::from_diatonic(d, key_alter(measure.fifths, d.rem_euclid(7) as u8)));
+            let other = key_of(
+                Pitch::from_diatonic(d, key_alter(measure.fifths, d.rem_euclid(7) as u8)),
+                n.clef_octave,
+            );
             let turns = if n.mordent { 2 } else { ((end - start) / quick).max(3) & !1 };
             let each = quick.min((end - start) / (turns + 1));
             // Termina en la nota principal.
             for k in 0..turns {
                 let k_key = if k % 2 == 0 { key } else { other };
-                out.push(sound(start, start + each, k_key, 1.0, false));
+                out.push(sound(start, start + each, k_key, 1.0, false, false));
                 start += each;
             }
         }
-        out.push(sound(start, end, key, gate, n.tie_start));
+        out.push(sound(start, end, key, gate, n.tie_start, n.untied));
     }
 }
 

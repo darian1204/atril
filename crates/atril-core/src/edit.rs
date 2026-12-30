@@ -104,7 +104,13 @@ pub fn apply(page: &mut Page, edit: &Edit) -> Result<Option<u32>, String> {
         }
         Edit::Tie { id } => {
             let n = page.notes.iter_mut().find(|n| n.id == id).ok_or(missing)?;
-            n.tie_start = !n.tie_start && n.pitch.is_some();
+            if n.pitch.is_some() {
+                n.tie_start = !n.tie_start;
+                n.untied = !n.tie_start;
+            } else {
+                n.tie_start = false;
+                n.untied = false;
+            }
             Ok(Some(id))
         }
         Edit::Rest { id } => {
@@ -126,7 +132,7 @@ pub fn apply(page: &mut Page, edit: &Edit) -> Result<Option<u32>, String> {
                 Some(pitch) => (None, Some(pitch)),
                 None => (n.silenced.or(near).or(Some(Pitch { step: 6, alter: 0, octave: 4 })), None),
             };
-            (n.trill, n.tie_start, n.tie_stop, n.whole_measure) = (false, false, false, false);
+            (n.trill, n.tie_start, n.tie_stop, n.untied, n.whole_measure) = (false, false, false, false, false);
             Ok(Some(id))
         }
         Edit::InsertAfter { id } => {
@@ -140,8 +146,8 @@ pub fn apply(page: &mut Page, edit: &Edit) -> Result<Option<u32>, String> {
             page.next_id += 1;
             new.onset = anchor.onset + anchor.dur;
             new.silenced = None;
-            (new.trill, new.tie_start, new.tie_stop, new.fermata, new.whole_measure) =
-                (false, false, false, false, false);
+            (new.trill, new.tie_start, new.tie_stop, new.untied, new.fermata, new.whole_measure) =
+                (false, false, false, false, false, false);
             let next_x = page
                 .notes
                 .iter()
@@ -162,7 +168,7 @@ pub fn apply(page: &mut Page, edit: &Edit) -> Result<Option<u32>, String> {
             new.pitch = Some(Pitch::from_diatonic(d, key_alter(fifths, d.rem_euclid(7) as u8)));
             new.id = page.next_id;
             page.next_id += 1;
-            (new.trill, new.tie_start, new.tie_stop) = (false, false, false);
+            (new.trill, new.tie_start, new.tie_stop, new.untied) = (false, false, false, false);
             let id = new.id;
             page.notes.push(new);
             Ok(Some(id))
@@ -188,7 +194,7 @@ pub fn apply(page: &mut Page, edit: &Edit) -> Result<Option<u32>, String> {
             Ok(None)
         }
         Edit::Time { measure, beats, beat_type } => {
-            if beats == 0 || !matches!(beat_type, 1 | 2 | 4 | 8 | 16) {
+            if !(1..=24).contains(&beats) || !matches!(beat_type, 1 | 2 | 4 | 8 | 16) {
                 return Err("Métrica no válida".into());
             }
             let first = page.measures.get(measure).ok_or("El compás no existe")?;

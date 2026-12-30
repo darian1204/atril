@@ -52,6 +52,23 @@ pub fn figure_ticks(figure: u8, dots: u8, tuplet: Option<(u8, u8)>) -> i64 {
     }
 }
 
+/// Semitonos por transponer cuando la clave ya desplaza la octava.
+pub fn effective_transpose(transpose: i32, clef_octave: i8) -> i32 {
+    if transpose < 0 && clef_octave < 0 {
+        (transpose + 12 * (clef_octave as i32).abs()).min(0)
+    } else {
+        transpose
+    }
+}
+
+fn is_zero(v: &i8) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Note {
@@ -71,11 +88,17 @@ pub struct Note {
     /// Altura que tenía antes de cambiarla a silencio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silenced: Option<Pitch>,
+    /// Octavas que desplaza la clave (por ejemplo -1 en clave de sol con 8 debajo).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub clef_octave: i8,
     pub grace: bool,
     pub trill: bool,
     pub mordent: bool,
     pub tie_start: bool,
     pub tie_stop: bool,
+    /// El usuario quitó la ligadura hacia la nota siguiente.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub untied: bool,
     pub staccato: bool,
     pub tenuto: bool,
     pub accent: bool,
