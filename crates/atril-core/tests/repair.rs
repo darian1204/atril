@@ -34,6 +34,7 @@ fn note(id: u32, measure: usize, onset: i64, figure: u8, dots: u8, p: Option<Pit
         fermata: false,
         velocity: 80,
         whole_measure: false,
+        doubtful: false,
         x: 0.0,
         y: 120.0,
     }
@@ -122,7 +123,7 @@ impl Builder {
                 vec![vec![[50.0, y - 30.0, y + 30.0], [right, y - 30.0, y + 30.0]]]
             })
             .collect();
-        snap::Geometry { systems, heads: self.heads.clone(), bars: vec![] }
+        snap::Geometry { systems, heads: self.heads.clone(), bars: vec![], doubtful: vec![] }
     }
 
     fn finish_and_snap(mut self) -> (Page, snap::Geometry) {
@@ -782,6 +783,7 @@ fn safe_on_empty_or_headless_pages() {
         systems: vec![],
         heads: vec![[f32::NAN, 0.0, 10.0, 10.0], [0.0, 0.0, 0.0, 0.0]],
         bars: vec![],
+        doubtful: vec![],
     };
     repair::repair(&mut weird, &bad_geom);
     assert!(!weird.notes[0].grace);
@@ -974,4 +976,43 @@ fn negative_double_dot_before_a_long_run_untouched() {
     let (page, _) = b.finish_and_snap();
     assert!(measure_notes(&page, m).iter().all(|n| n.dots == 0));
     assert_eq!(measure_notes(&page, m).last().map(|n| n.onset + n.dur), Some(onset));
+}
+
+// ============================================================================
+// Silencios que el lector señala como dudosos
+// ============================================================================
+
+#[test]
+fn doubtful_rest_is_flagged_until_fixed() {
+    let mut b = Builder::new();
+    b.add_normal_measure(0, 3, 4);
+    let m = b.add_measure(0, 3, 4);
+    let (x, y) = (b.x, 100.0);
+    let t = b.push(m, 0, 2, 0, None, false, None);
+    let t = b.push(m, t, 2, 0, None, false, None);
+    b.push(m, t, 2, 0, Some(pitch(6, 4)), false, Some((20.0, 15.0)));
+    let mut geometry = b.geometry();
+    let read = |geometry: &snap::Geometry| {
+        let mut page = b.page.clone();
+        snap::snap(&mut page, geometry);
+        page
+    };
+    assert!(!check::suspicious(&read(&geometry), 0, false)[m]);
+    // Lejos de cualquier silencio, o sobre una nota: no marca nada.
+    geometry.doubtful = vec![[x + 15.0, y], [x + 80.0, y]];
+    assert!(!check::suspicious(&read(&geometry), 0, false)[m]);
+
+    geometry.doubtful = vec![[x + 0.4, y]];
+    let mut page = read(&geometry);
+    assert_eq!(measure_notes(&page, m).iter().map(|n| n.doubtful).collect::<Vec<_>>(), [true, false, false]);
+    assert!(check::suspicious(&page, 0, false)[m]);
+    // Lo guardado conserva el aviso.
+    let copy: Page = serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+    assert!(check::suspicious(&copy, 0, false)[m]);
+    // Se quita al aceptar el compás o al poner la nota.
+    let mut ok = page.clone();
+    ok.measures[m].reviewed = true;
+    assert!(!check::suspicious(&ok, 0, false)[m]);
+    page.notes.iter_mut().find(|n| n.doubtful).unwrap().pitch = Some(pitch(1, 5));
+    assert!(!check::suspicious(&page, 0, false)[m]);
 }

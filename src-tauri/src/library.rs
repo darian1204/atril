@@ -75,7 +75,7 @@ pub struct PieceCard {
 }
 
 /// Sube cuando el lector mejora: las páginas sin corregir se leen otra vez.
-const READER_VERSION: u32 = 2;
+const READER_VERSION: u32 = 3;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)

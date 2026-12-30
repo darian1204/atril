@@ -501,7 +501,9 @@ export async function player(root: HTMLElement, id: string, exit: () => void) {
     const total = Math.max(0, ...data.notes.filter((n) => n.measure === place.measure && n.part === piece.part && !n.grace).map((n) => n.onset + n.dur));
     const beat = (TPQ * 4) / m.beatType;
     const format = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(2).replace(/0$/, "").replace(".", ","));
-    return { m, suspicious: sheets[place.page].view.suspicious[place.measure], text: `${format(total / beat)} de ${m.beats} tiempos` };
+    const suspicious = sheets[place.page].view.suspicious[place.measure];
+    const doubt = suspicious && data.notes.some((n) => n.measure === place.measure && n.part === piece.part && n.doubtful && !n.pitch);
+    return { m, suspicious, text: `${format(total / beat)} de ${m.beats} tiempos${doubt ? ". Un silencio parece ser nota" : ""}` };
   }
 
   function drawEditor() {

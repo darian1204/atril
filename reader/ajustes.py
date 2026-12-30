@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 from homr import staff_parsing
 from homr.model import Staff, StaffPoint
-from homr.transformer.vocabulary import EncodedSymbol
+from homr.transformer.decoder_inference import ScoreDecoder
+from homr.transformer.vocabulary import EncodedSymbol, empty, nonote
 
 STEP = 10
 
@@ -153,7 +154,98 @@ def find_missing(staffs, gray):
     return missing
 
 
+# ---------- Notas sin tono ----------
+
+
+class _Edited:
+    """Salida del modelo ya corregida, con la misma cara que la de onnxruntime."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def numpy(self):
+        return self.values
+
+
+class _KnownPitch:
+    """Da tono a las notas que el modelo deja sin tono; homr las convertiría en silencios.
+
+    Figura y tono se eligen por separado. Con un matiz impreso junto a la nota (`ff`, `p`), el
+    modelo duda entre nota y matiz, y como el matiz no tiene tono gana "sin tono". Si la figura
+    dice que es nota, se descarta esa parte de la duda y se elige con lo que queda, siempre que
+    un solo tono destaque. Si no, suele ser otra cosa (una clave, un silencio): queda sin tono y
+    `doubtful_rests` la señala para revisarla.
+    """
+
+    def __init__(self, decoder):
+        self._rhythms = decoder.inv_rhythm_vocab
+        self._blank_pitches = [i for i, name in decoder.inv_pitch_vocab.items() if name in (nonote, empty)]
+        self._blanks = {
+            2: next(i for i, name in decoder.inv_lift_vocab.items() if name == empty),
+            4: next(i for i, name in decoder.inv_articulation_vocab.items() if name == empty),
+        }
+
+    def edit(self, outputs):
+        outputs = list(outputs)
+        rhythm = self._rhythms.get(int(outputs[0].numpy()[0, -1].argmax()), "")
+        pitch = outputs[1].numpy()
+        if not rhythm.startswith("note") or int(pitch[0, -1].argmax()) not in self._blank_pitches:
+            return outputs
+        chance = _softmax(pitch[0, -1])
+        blank = float(chance[self._blank_pitches].sum())
+        chance[self._blank_pitches] = 0
+        if 1 - blank < LEAST_PITCH or chance.max() < SURE_PITCH * (1 - blank):
+            return outputs
+        pitch = pitch.copy()
+        pitch[0, -1, self._blank_pitches] = -np.inf
+        outputs[1] = _Edited(pitch)
+        for output, none in self._blanks.items():
+            # Lo que "sin alteración" o "sin adorno" le debe a que quizá era un matiz.
+            values = outputs[output].numpy()
+            chance = _softmax(values[0, -1])
+            chance[none] = max(0.0, chance[none] - blank)
+            values = values.copy()
+            values[0, -1] = chance
+            outputs[output] = _Edited(values)
+        return outputs
+
+
+# Con menos que esto a favor de algún tono, la figura no basta para decir que hay una nota.
+LEAST_PITCH = 0.05
+# Parte que debe llevarse el mejor tono. En hojas reales los buenos pasan de 0.98 y los falsos no llegan a 0.8.
+SURE_PITCH = 0.9
+
+
+def _softmax(values):
+    values = np.exp(values.astype(np.float64) - values.max())
+    return values / values.sum()
+
+
+def _install_known_pitch():
+    generate = ScoreDecoder.generate
+
+    def generate_with_pitch(self, *args, **kwargs):
+        # Se cambia la función y no el objeto: el onnxruntime de Android guarda ahí sus resultados.
+        if not hasattr(self, "known_pitch"):
+            self.known_pitch, outputs = _KnownPitch(self), self.io_binding.get_outputs
+            self.io_binding.get_outputs = lambda: self.known_pitch.edit(outputs())
+        return generate(self, *args, **kwargs)
+
+    ScoreDecoder.generate = generate_with_pitch
+
+
+def doubtful_rests(voices):
+    """Posición de los silencios que para el modelo eran notas, pero sin saber cuál."""
+    return [
+        [round(float(v), 1) for v in symbol.image_coordinates]
+        for voice in voices
+        for symbol in voice
+        if symbol.rhythm.startswith("note") and symbol.pitch in (nonote, empty) and _x(symbol) is not None
+    ]
+
+
 def install(homr_main):
+    _install_known_pitch()
     load, detect = homr_main.load_and_preprocess_predictions, homr_main.detect_staff
     page = {}
 

@@ -100,6 +100,7 @@ def read_page(image, out, times):
     )
     bars = [b[0] for b in geometry["bars"]]
     parsed = ajustes.align_measures(parsed, bars)
+    geometry["doubtful"] = ajustes.doubtful_rests(parsed)
     xml = generate_xml(
         XmlGeneratorArguments(), parsed, "", [tuple(t) if t else None for t in times] if times else None
     )

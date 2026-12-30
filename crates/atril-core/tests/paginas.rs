@@ -206,7 +206,7 @@ fn simple(measures: Vec<Measure>) -> Page {
             tuplet: None, pitch: Some(Pitch { step: 0, alter: 0, octave: 4 }), silenced: None, clef_octave: 0,
             grace: false, trill: false, mordent: false, tie_start: false, tie_stop: false, untied: false,
             staccato: false, tenuto: false, accent: false, slurred: false, fermata: false, velocity: 80,
-            whole_measure: false, x: 0.0, y: 0.0,
+            whole_measure: false, doubtful: false, x: 0.0, y: 0.0,
         })
         .collect();
     Page { parts: vec![PartInfo { staves: 1 }], systems: vec![], measures, notes, next_id: 100 }

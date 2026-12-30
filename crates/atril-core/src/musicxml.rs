@@ -175,6 +175,7 @@ pub fn parse(xml: &str) -> Result<Page, String> {
                             slurred: open_slurs > 0,
                             fermata: has(item, "fermata"),
                             velocity,
+                            doubtful: false,
                             whole_measure: item
                                 .children()
                                 .any(|c| c.has_tag_name("rest") && c.attribute("measure") == Some("yes")),

@@ -6,7 +6,7 @@ export interface Pitch { step: number; alter: number; octave: number }
 export interface Note {
   id: number; measure: number; part: number; staff: number; voice: number;
   onset: number; dur: number; figure: number; dots: number; tuplet: [number, number] | null;
-  pitch: Pitch | null; clefOctave?: number; grace: boolean; trill: boolean; tieStart: boolean; x: number; y: number;
+  pitch: Pitch | null; doubtful?: boolean; clefOctave?: number; grace: boolean; trill: boolean; tieStart: boolean; x: number; y: number;
 }
 export interface Measure {
   system: number; beats: number; beatType: number; fifths: number; x0: number; x1: number; reviewed: boolean;

@@ -107,6 +107,9 @@ pub struct Note {
     pub velocity: u8,
     /// Silencio que ocupa el compás completo.
     pub whole_measure: bool,
+    /// Silencio que para el lector era una nota, pero sin saber de qué tono.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub doubtful: bool,
     /// Posición en la imagen de la página.
     pub x: f32,
     pub y: f32,

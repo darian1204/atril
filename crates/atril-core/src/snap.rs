@@ -13,6 +13,9 @@ pub struct Geometry {
     pub systems: Vec<Vec<Vec<[f32; 3]>>>,
     pub heads: Vec<[f32; 4]>,
     pub bars: Vec<[f32; 4]>,
+    /// Silencios `[x, y]` que para el lector eran notas, pero sin saber de qué tono.
+    #[serde(default)]
+    pub doubtful: Vec<[f32; 2]>,
 }
 
 struct Group {
@@ -52,7 +55,19 @@ fn band_distance(line: &[[f32; 3]], x: f32, y: f32) -> f32 {
     (top - y).max(y - bottom).max(0.0)
 }
 
+/// Marca los silencios dudosos. Va antes de acomodar, cuando las posiciones aún son las del lector.
+fn mark_doubtful(page: &mut Page, geometry: &Geometry) {
+    for d in &geometry.doubtful {
+        let near = |n: &Note| (n.x - d[0]).abs().max((n.y - d[1]).abs());
+        let rests = page.notes.iter_mut().filter(|n| n.pitch.is_none() && !n.whole_measure);
+        if let Some(rest) = rests.min_by(|a, b| near(a).total_cmp(&near(b))).filter(|n| near(n) < 2.0) {
+            rest.doubtful = true;
+        }
+    }
+}
+
 pub fn snap(page: &mut Page, geometry: &Geometry) {
+    mark_doubtful(page, geometry);
     page.systems = geometry
         .systems
         .iter()

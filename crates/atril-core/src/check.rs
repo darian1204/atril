@@ -113,6 +113,12 @@ pub fn suspicious(page: &Page, part: usize, first_page: bool) -> Vec<bool> {
             bad[last] = false;
         }
     }
+    // La duración cuadra, pero el lector vio una nota donde quedó un silencio.
+    for n in page.notes.iter().filter(|n| n.part == part && n.doubtful && n.pitch.is_none()) {
+        if let Some(flag) = bad.get_mut(n.measure) {
+            *flag = true;
+        }
+    }
     for (flag, measure) in bad.iter_mut().zip(&page.measures) {
         *flag &= !measure.reviewed;
     }
