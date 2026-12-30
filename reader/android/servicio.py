@@ -25,6 +25,11 @@ def _prepare():
 
     if "cv2.typing" not in sys.modules:  # solo son anotaciones y este OpenCV no las trae
         cv2.typing = _stand_in("cv2.typing", __getattr__=lambda name: object)
+    # homr pasa el tamaño como arreglo de numpy y el OpenCV de Android (4.5) solo acepta una tupla.
+    resize = cv2.resize
+    cv2.resize = lambda src, dsize, *args, **kwargs: resize(
+        src, None if dsize is None else tuple(int(v) for v in dsize), *args, **kwargs
+    )
     return cv2
 
 

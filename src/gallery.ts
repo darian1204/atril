@@ -83,6 +83,8 @@ export async function gallery(root: HTMLElement, enter: (id: string) => void) {
     views.node.hidden = !cards.length;
     const turning = view !== "grid" && shown.length > 0;
     carousel.node.hidden = !turning;
+    // Una clase y no `:has()`: el WebView de la tablet (Huawei) no lo entiende.
+    carousel.node.parentElement!.classList.toggle("turning", turning);
     grid.hidden = turning;
     if (turning) { carousel.set(shown, carousel.current() || centre); return; }
     if (!cards.length) {

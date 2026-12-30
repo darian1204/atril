@@ -51,7 +51,7 @@ input[type="range"] { accent-color: var(--green); min-height: 44px; }
 .quiet { border-color: transparent; background: none; padding: 0 10px; color: var(--soft); }
 .empty { grid-column: 1 / -1; text-align: center; padding: 16vh 0; color: var(--soft); }
 .empty .big { font-size: 22px; color: var(--ink); margin-bottom: 6px; }
-.gallery:has(.shelf:not([hidden])) { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 20px; }
+.gallery.turning { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 20px; }
 .views button { padding: 0 12px; }
 .shelf { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0 -32px; position: relative; }
 .stage { flex: 1; min-height: 0; position: relative; overflow: clip; cursor: grab; touch-action: none; }
@@ -70,7 +70,7 @@ input[type="range"] { accent-color: var(--green); min-height: 44px; }
 .shelf[data-view="arc"] .track { top: calc(var(--card) / 2 + 14px); }
 .shelf[data-view="arc"] .caption { position: relative; pointer-events: none; }
 .shelf[data-view="arc"] .caption > * { pointer-events: auto; }
-.shelf[data-view="focus"] .stage { mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); }
+.shelf[data-view="focus"] .stage { -webkit-mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); mask-image: linear-gradient(90deg, transparent, #000 14%, #000 86%, transparent); }
 .shelf[data-view="ring"] .stage { perspective: 1500px; perspective-origin: 50% 50%; }
 .shelf[data-view="ring"] .track { transform-style: preserve-3d; transform: rotateX(-9deg); top: 56%; }
 @media (max-width: 1150px) { .views span:not(.icon) { display: none; } }
