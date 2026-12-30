@@ -5,6 +5,7 @@ pub mod check;
 pub mod edit;
 pub mod model;
 pub mod musicxml;
+pub mod repair;
 pub mod snap;
 pub mod timeline;
 

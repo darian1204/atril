@@ -104,12 +104,12 @@ fn suspicious_measures() {
             println!("{name} parte {part}: {}/{} {list:?}", list.len(), bad.len());
         }
     }
-    // Doble puntillo no leído en Kreisler p. 5: compases 3, 16, 20 y 24.
+    // Kreisler p. 5: el doble puntillo de los compases 3, 16 y 20 se corrige solo; el 24 sigue avisando.
     let bad = check::suspicious(&load("kreisler05").0, 0, true);
-    for m in [3, 16, 20, 24] {
-        assert!(bad[m - 1], "compás {m}");
+    for m in [1, 3, 16, 20] {
+        assert!(!bad[m - 1], "compás {m}");
     }
-    assert!(!bad[0]);
+    assert!(bad[23]);
 }
 
 #[test]
@@ -117,6 +117,9 @@ fn fixing_a_dotted_note_fixes_the_measure() {
     needs!("kreisler05");
     let (mut page, _) = load("kreisler05");
     let trill = page.notes.iter().find(|n| n.measure == 2 && n.trill).unwrap().id;
+    // `repair` ya le puso los dos puntillos: se quitan para probar la corrección a mano.
+    edit::apply(&mut page, &edit::Edit::Dots { id: trill, dots: 0 }).unwrap();
+    assert!(check::suspicious(&page, 0, true)[2]);
     let after: Vec<i64> = page.notes.iter().filter(|n| n.measure == 2).map(|n| n.onset).collect();
     edit::apply(&mut page, &edit::Edit::Dots { id: trill, dots: 2 }).unwrap();
     assert!(!check::suspicious(&page, 0, true)[2]);

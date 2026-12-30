@@ -276,13 +276,52 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
             untied,
         };
 
+        // Adornos al final de la nota (p. ej. resolución de trino al cierre del compás).
+        let end_onset = n.onset + n.dur;
+        let next_pitched = notes.iter().any(|o| {
+            !o.grace && o.onset == end_onset && o.staff == n.staff && o.voice == n.voice && o.pitch.is_some()
+        });
+        let tail_graces: Vec<&Note> = if next_pitched {
+            Vec::new()
+        } else {
+            notes
+                .iter()
+                .copied()
+                .filter(|g| {
+                    g.grace && g.onset == end_onset && g.staff == n.staff && g.voice == n.voice && g.pitch.is_some()
+                })
+                .collect()
+        };
+        let first_ending = !notes[..i].iter().any(|o| {
+            !o.grace
+                && o.pitch.is_some()
+                && o.onset + o.dur == end_onset
+                && o.staff == n.staff
+                && o.voice == n.voice
+        });
+
         // Continúa una nota ligada, salvo si el usuario la soltó.
         if let Some(previous) = out.iter_mut().rev().take(64).find(|s| {
             s.key == key && s.staff == n.staff && s.end == start && !s.untied && (s.tied || n.tie_stop)
         }) {
-            previous.end = end;
-            previous.tied = n.tie_start;
+            let tail_each = if tail_graces.is_empty() {
+                0
+            } else {
+                quick.min((end - start) / (2 * tail_graces.len() as i64))
+            };
+            let tail_dur = tail_each * tail_graces.len() as i64;
+            previous.end = end - tail_dur;
+            previous.tied = n.tie_start && tail_dur == 0;
             previous.untied = n.untied;
+            if first_ending && tail_each > 0 {
+                let mut t = end - tail_dur;
+                for g in &tail_graces {
+                    if let Some(p) = g.pitch {
+                        out.push(sound(t, t + tail_each, key_of(p, g.clef_octave), 1.0, false, false));
+                    }
+                    t += tail_each;
+                }
+            }
             continue;
         }
 
@@ -297,13 +336,23 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
             !notes[..i].iter().any(|o| !o.grace && o.onset == n.onset && o.staff == n.staff && o.voice == n.voice);
         if !graces.is_empty() {
             let each = quick.min(n.dur / (2 * graces.len() as i64));
-            for g in graces.iter().rev() {
-                if let (true, Some(p)) = (first_of_chord, g.pitch) {
-                    out.push(sound(start, start + each, key_of(p, g.clef_octave), 1.0, false, false));
+            if each > 0 {
+                for g in graces.iter().rev() {
+                    if let (true, Some(p)) = (first_of_chord, g.pitch) {
+                        out.push(sound(start, start + each, key_of(p, g.clef_octave), 1.0, false, false));
+                    }
+                    start += each;
                 }
-                start += each;
             }
         }
+
+        let tail_each = if tail_graces.is_empty() {
+            0
+        } else {
+            quick.min((end - start) / (2 * tail_graces.len() as i64))
+        };
+        let tail_dur = tail_each * tail_graces.len() as i64;
+        end -= tail_dur;
 
         if n.trill || n.mordent {
             let d = pitch.diatonic() + if n.mordent { -1 } else { 1 };
@@ -320,7 +369,17 @@ fn add_notes(out: &mut Vec<Sounding>, notes: &[&Note], measure: &Measure, now: i
                 start += each;
             }
         }
-        out.push(sound(start, end, key, gate, n.tie_start, n.untied));
+        let main_gate = if tail_dur > 0 { 1.0 } else { gate };
+        out.push(sound(start, end, key, main_gate, n.tie_start && tail_dur == 0, n.untied));
+        if first_ending && tail_each > 0 {
+            let mut t = end;
+            for g in &tail_graces {
+                if let Some(p) = g.pitch {
+                    out.push(sound(t, t + tail_each, key_of(p, g.clef_octave), 1.0, false, false));
+                }
+                t += tail_each;
+            }
+        }
     }
 }
 

@@ -108,6 +108,7 @@ pub fn snap(page: &mut Page, geometry: &Geometry) {
             place(page, &mut groups, &columns);
         }
     }
+    crate::repair::repair(page, geometry);
     measure_bounds(page, geometry);
 }
 
